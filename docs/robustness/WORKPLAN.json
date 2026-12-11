@@ -10,9 +10,9 @@
     "Commit and push after each verified batch; keep ANCHOR.json, CHANGELOG.md and WORKPLAN.json identical in both repos."
   ],
   "counts": {
-    "done": 96,
+    "done": 100,
     "partial": 9,
-    "open": 45
+    "open": 41
   },
   "items": [
     {
@@ -767,7 +767,8 @@
       "id": 106,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "RSAC: owner capability tokens signed by the phone's ed25519 key, accepted beside the admin token",
-      "status": "open",
+      "status": "done",
+      "evidence": "docs/robustness/notes/rsac.md; contract.mjs lines.capability and RSAC; server.mjs assertAdmin(body, scope, at) accepts a phone-signed capability beside the admin token (scope, expiry, nonce replay, body and route binding); phone rsac.ts (owner key allium/rsac/v1). Tests: container tests/rsac.test.mjs, phone tests/rsac.test.mjs.",
       "acceptance": "lines.capability in contract.mjs; assertAdmin accepts; scope, expiry, nonce replay; tests",
       "owner": "rsac"
     },
@@ -775,7 +776,8 @@
       "id": 107,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Remote augmentation over DINS: change swarm size, add dins:// names, through RSAC only",
-      "status": "open",
+      "status": "done",
+      "evidence": "POST /v1/seed/budget mode swarm (scope swarm-size), owner names through PUT /v1/site/:name (scope names), owner health; Node screen rsac-panel.tsx. Tests: tests/rsac.test.mjs in both repos.",
       "acceptance": "existing admin routes accept capability; Node screen drives them; tests",
       "owner": "rsac"
     },
@@ -783,7 +785,8 @@
       "id": 108,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Mirror cross-check: seed list carries content id; mirror manifest (hash, size) compares two containers",
-      "status": "open",
+      "status": "done",
+      "evidence": "/v1/seed/list names carry id; POST /v1/seed/mirror mode manifest; phone compareManifests and Node screen 'Compare with another container'. Tests: tests/rsac.test.mjs in both repos (manifest equal across two data dirs, differs after a change).",
       "acceptance": "read mirror.mjs; /v1/seed/list adds id; /v1/seed/mirror manifest mode; test two data dirs",
       "owner": "rsac"
     },
@@ -791,7 +794,8 @@
       "id": 109,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Container portability: export and import of the container's data dir, verified by manifest",
-      "status": "open",
+      "status": "done",
+      "evidence": "portable.mjs export/import (sealed FTX1 archive, manifest verified before and after the swap), CLI export/archive/import/manifest, RSAC export mode. Tests: container tests/rsac.test.mjs (round trip equal manifest, wrong code and cut archive refused, CLI round trip).",
       "acceptance": "documented CLI export/import; manifest equal after move",
       "owner": "rsac"
     },
