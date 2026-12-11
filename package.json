@@ -21,7 +21,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "typecheck:ft": "tsc -p tsconfig.json",
-    "test:ft": "node --experimental-strip-types --no-warnings --test tests/discovery.test.mjs tests/direct.test.mjs tests/app.test.mjs tests/p2p.test.mjs tests/streams.test.mjs tests/resilience.test.mjs tests/offload.test.mjs tests/gossip.test.mjs tests/keyring.test.mjs tests/governance.test.mjs tests/version.test.mjs tests/rsac.test.mjs tests/names.test.mjs tests/network.test.mjs",
+    "test:ft": "node --experimental-strip-types --no-warnings --test tests/discovery.test.mjs tests/direct.test.mjs tests/app.test.mjs tests/p2p.test.mjs tests/streams.test.mjs tests/resilience.test.mjs tests/offload.test.mjs tests/gossip.test.mjs tests/keyring.test.mjs tests/circles.test.mjs tests/governance.test.mjs tests/version.test.mjs tests/rsac.test.mjs tests/names.test.mjs tests/network.test.mjs",
     "check": "npm run -s typecheck:ft && npm run -s test:ft",
     "build:android": "vite build -c scripts/android.vite.config.ts --outDir android/app/src/main/assets/www --emptyOutDir"
   },

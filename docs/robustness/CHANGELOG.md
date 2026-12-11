@@ -126,3 +126,12 @@ Verified: phone 51 pass; container 23 pass; JUnit 11 pass; API-26 compile shows 
 | `directory.ts`, `direct.ts` | `isBlocked` on every inbound path: hello (not shown), card swap, wire items, notes, drops, room lines, streams (calls and files) and lookups. Notes carry their wire signer locally. |
 | `keyring-view.tsx` (new), People screen | Signed contacts with both signatures and "Withdraw signature" with a confirm step. |
 | Tests | `tests/keyring.test.mjs` (4). |
+
+## Circles phone to phone, owner decisions (items 151 to 154)
+
+| Area | Change |
+|---|---|
+| `store.ts` | Creating a circle or removing a member sends the circle (every epoch's wraps, never the group key) to each member's own phone; each letter is sent sealed to every member. Direct first, a container mailbox only if a phone is off. A member opens the key from its own wrap. The sender must be a signed, trusted contact, a member of that epoch, and the wire signer. Before this, circles lived only on the phone that made them. |
+| `directory.ts` | `pullSignedDrops` returns each drop with the key that signed it. |
+| Workplan | Items 151 (rsac), 152 (network) and 153 (names) record the owner's decisions; item 154 is the circles work. |
+| Tests | `tests/circles.test.mjs` (2, no container). Governance tests now accept more than 150 items, numbered without gaps. |

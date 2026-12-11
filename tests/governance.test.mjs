@@ -21,7 +21,8 @@ test("robustness docs and leak vectors are byte-identical to the container repo'
 
 test("workplan counts match its items and every closed item names evidence", () => {
   const plan = JSON.parse(fs.readFileSync(path.join(root, "docs/robustness/WORKPLAN.json"), "utf8"));
-  assert.equal(plan.items.length, 150);
+  assert.ok(plan.items.length >= 150);
+  assert.deepEqual(plan.items.map((item) => item.id), plan.items.map((_, i) => i + 1), "items are numbered 1, 2, 3 ... with no gaps");
   const counts = { done: 0, partial: 0, open: 0 };
   for (const item of plan.items) {
     assert.ok(item.status in counts, `item ${item.id} has status ${item.status}`);

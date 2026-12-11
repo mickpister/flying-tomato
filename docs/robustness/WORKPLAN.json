@@ -10,9 +10,9 @@
     "Commit and push after each verified batch; keep ANCHOR.json, CHANGELOG.md and WORKPLAN.json identical in both repos."
   ],
   "counts": {
-    "done": 104,
+    "done": 105,
     "partial": 9,
-    "open": 37
+    "open": 40
   },
   "items": [
     {
@@ -1096,6 +1096,37 @@
       "title": "WORKPLAN.json has no open items; ANCHOR next is empty",
       "status": "open",
       "acceptance": "final state"
+    },
+    {
+      "id": 151,
+      "area": "K. Owner decisions",
+      "title": "Ownership is possession of the 24 words; there is no handover of a container or an account",
+      "status": "open",
+      "acceptance": "Owner decision. Agent rsac records how ownership follows the phrase (owner key from allium/rsac/v1) and that no handover path exists; test that only the phrase's key acts as owner.",
+      "owner": "rsac"
+    },
+    {
+      "id": 152,
+      "area": "K. Owner decisions",
+      "title": "Key server: sealed zero-knowledge records in a DAG ledger under a network ID; first-seen counted by peers; signed withdrawals; online count from anonymous beats",
+      "status": "open",
+      "acceptance": "Owner decision. Agent network builds and tests it inside existing routes.",
+      "owner": "network"
+    },
+    {
+      "id": 153,
+      "area": "K. Owner decisions",
+      "title": "Community moderation of swarm shares: signed complaints from established identities; 10 distinct complaints in 30 days eject a share; a local block is always available",
+      "status": "open",
+      "acceptance": "Owner decision. Agent names builds and tests it; the local block works with no container.",
+      "owner": "names"
+    },
+    {
+      "id": 154,
+      "area": "F. Messages, files, calls and their screens",
+      "title": "Circles work phone to phone with no container: each member gets the circle and its letters over direct paths",
+      "status": "done",
+      "evidence": "store.ts shareCircle/takeCircleDrop: the circle (wraps only, never the key) and each sealed letter go to every member's own phone through publishDrop (direct first, mailbox only as fallback); a member opens the group key from its own wrap; the sender must be a signed contact, a member, and the wire signer. tests/circles.test.mjs (2 tests, no container)."
     }
   ]
 }

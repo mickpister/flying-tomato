@@ -307,8 +307,14 @@ export async function publishDrop(edSecretHex: string, to: string, body: string)
   await relayCall("pub", event);
 }
 
+/** Drops with the key that signed each wire item, for readers that must know who sent them (circle letters). */
+export async function pullSignedDrops(address: string): Promise<{ body: string; signer: string }[]> {
+  if (legacyClearnet()) return (await pullDrops(address)).map((body) => ({ body, signer: "" }));
+  return receiveDropItems(address).then((items) => items.map((item) => ({ body: item.body, signer: item.from })));
+}
+
 export async function pullDrops(address: string): Promise<string[]> {
-  if (!legacyClearnet()) return receiveDrops(address);
+  if (!legacyClearnet()) return (await receiveDropItems(address)).map((item) => item.body);
   const rows = await relayCall("req", { kinds: [DROP_KIND], "#d": [address], limit: 20 });
   const bodies: string[] = [];
   for (const raw of rows) {
@@ -1329,16 +1335,16 @@ function roomOf(body: string): string | null {
  * Mail and private-room lines share one read, but each reader takes only its own: the chat used to drain
  * every drop and discard room lines, and a room used to discard mail and other rooms' lines.
  */
-async function receiveDrops(address: string): Promise<string[]> {
+async function receiveDropItems(address: string): Promise<Item[]> {
   await pump();
   void address;
-  const mine: string[] = [];
+  const mine: Item[] = [];
   const keep: Item[] = [];
   for (const item of queues.drops.splice(0)) {
     if (phraseMaterial(item.body)) continue;
     if (isBlocked(item.from)) continue;
     if (roomOf(item.body)) keep.push(item);
-    else mine.push(item.body);
+    else mine.push(item);
   }
   queues.drops.push(...keep.slice(-500));
   return mine;
