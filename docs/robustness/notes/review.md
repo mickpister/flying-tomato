@@ -22,6 +22,7 @@ Phone typecheck and tests, container tests, Android bundle build, JUnit (WireTes
 | 2 | cb9436a (rsac) | 1cb26a3 (rsac) | all green: phone 58, container 34 |
 | 3 | 4f3c56e (names), d636118 (gossip), 19dc195 | dfe84e0, c2bebf9, 5a4c9f6 | all green: phone 69, container 41 |
 | 4 | 95c83d4 (network) | 703525d (network) | all green: phone 73, container 51; API-26 error set unchanged |
+| 5 | 87dc284 (voice) | b90dcc7 (voice) | full test:ft on the merged branch: phone 84, container 57 (after R4), JUnit 12 |
 
 Vendored files byte-identical after round 4: contract.mjs, protocol.mjs, swarm.mjs/swarmcore.mjs, nodeid.mjs.
 Frozen constants: protocol.mjs and swarm.mjs untouched in the container since 0.01; PCH_NET and LEAK unchanged.
@@ -43,3 +44,7 @@ Frozen constants: protocol.mjs and swarm.mjs untouched in the container since 0.
   phone can publish a record, so in practice this is a rate-limited relay for any publisher (120/min overall, 60/min per
   sender key), carrying only signed, sealed wire items. Fine as built; the notes' "not an open relay" should say that.
 - R3 (minor, nobody owns it): `pingPeer` maps a `FT1 busy` reply, but `answerLine` never sends one. Harmless.
+- R4 (fixed by review, container; pre-existing, widened by voice): `acceptOne` waited for a caller's first bytes with
+  no time limit, and voice's `FT1 ` branch added a second unbounded wait for the newline. The container runs four
+  acceptors, so four I2P callers that connect and send nothing made it unreachable. Now `firstBytes()` drops a silent
+  caller after 30 s and removes its listeners. Not covered by a test (needs a live SAM accept); covered by review.
