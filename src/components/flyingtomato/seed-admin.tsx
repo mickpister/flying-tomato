@@ -4,6 +4,7 @@ import { backupKeyring, backupReady, backupTo, restoreFrom, restoreKeyringFrom }
 import { listingStatus } from "@/lib/flyingtomato/directory";
 import { addSeed, removeSeed, readSeeds } from "@/lib/flyingtomato/seeds";
 import { VERSION } from "@/lib/flyingtomato/node-link";
+import { BandwidthCard } from "./bandwidth-card";
 import { DirectCard } from "./direct-card";
 import { Button, Card } from "./ui";
 
@@ -71,6 +72,7 @@ export function SeedAdmin() {
         </p>
       </Card>
       <DirectCard />
+      <BandwidthCard />
       <Card>
         <label className="block text-sm text-fg">
           Destination

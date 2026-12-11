@@ -1,10 +1,16 @@
 import type { HybridEnvelope } from "./types";
+import type { CallVia } from "./callstatus";
+
+/** Group calls name their group and members; a relayed offer carries its room. All optional and additive. */
+type Extra = { group?: string; members?: string[]; via?: CallVia; prefer?: "direct" | "relay" };
 
 export type CallWire =
-  | { kind: "offer"; from: string; to: string; fromName: string; envelope: HybridEnvelope }
-  | { kind: "answer"; from: string; to: string }
-  | { kind: "frame"; from: string; to: string; seq: number; nonce: string; ct: string }
-  | { kind: "hangup"; from: string; to: string };
+  | ({ kind: "offer"; from: string; to: string; fromName: string; envelope: HybridEnvelope } & Extra)
+  | ({ kind: "answer"; from: string; to: string } & Extra)
+  | ({ kind: "frame"; from: string; to: string; seq: number; nonce: string; ct: string } & Extra)
+  | ({ kind: "hangup"; from: string; to: string } & Extra)
+  | ({ kind: "decline"; from: string; to: string } & Extra)
+  | ({ kind: "busy"; from: string; to: string } & Extra);
 
 const listeners = new Set<(message: CallWire) => void>();
 let channel: BroadcastChannel | null = null;
@@ -12,7 +18,7 @@ let pendingOffer: Extract<CallWire, { kind: "offer" }> | null = null;
 
 function fan(message: CallWire) {
   if (message.kind === "offer") pendingOffer = message;
-  if (message.kind === "answer" || message.kind === "hangup") pendingOffer = null;
+  if (message.kind === "answer" || message.kind === "hangup" || message.kind === "decline" || message.kind === "busy") pendingOffer = null;
   for (const listener of listeners) listener(message);
 }
 

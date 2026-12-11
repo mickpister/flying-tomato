@@ -35,7 +35,22 @@ fs.writeFileSync(path.join(data, "destination.txt"), CONTAINER);
 export const container = haveNode ? await import(path.join(nodeDir, "server.mjs")) : null;
 
 export const phones = [];
-export const net = { latencyMs: 0, dropChunk: null };
+export const net = { latencyMs: 0, dropChunk: null, jitterMs: 0, loss: 0, lossOf: null, seed: 1 };
+/** Containers that take line streams (relayed calls, probes): destination -> { relay, seen }. */
+export const relays = new Map();
+// A small seeded generator, so a test with jitter and loss runs the same way every time.
+const rand = () => {
+  net.seed = (net.seed * 1103515245 + 12345) & 0x7fffffff;
+  return net.seed / 0x7fffffff;
+};
+const delay = () => net.latencyMs + (net.jitterMs ? rand() * net.jitterMs : 0);
+/** I2P streams are ordered: a line never overtakes the one before it, so jitter shows up as bunching, not reordering. */
+const ordered = (link) => {
+  const at = Math.max(link.last || 0, Date.now() + delay());
+  link.last = at;
+  return Math.max(0, at - Date.now());
+};
+const lost = (line) => net.loss > 0 && (net.lossOf ? net.lossOf(line) : true) && rand() < net.loss;
 export const on = (phone) => {
   active = phone;
 };
@@ -72,6 +87,38 @@ globalThis.Tomato = {
     const from = active;
     const answer = globalThis.__ftDins;
     setImmediate(() => {
+      const box = relays.get(dest);
+      if (box) {
+        // A container's SAM stream: the relay answers the first line and then reads lines, as serveLines does.
+        const outId = `o${(streamSeq += 1)}`;
+        const back = { last: 0 };
+        const peer = {
+          send(line) {
+            if (!streams.has(outId)) return false;
+            setTimeout(() => {
+              const prev = active;
+              on(from);
+              from.stream(outId, line);
+              on(prev);
+            }, ordered(back));
+            return true;
+          },
+          close() {
+            if (!streams.has(outId)) return;
+            streams.delete(outId);
+            setTimeout(() => {
+              const prev = active;
+              on(from);
+              from.stream(outId, null);
+              on(prev);
+            }, net.latencyMs);
+          },
+        };
+        const kept = box.relay.accept(first, peer);
+        if (!kept.line) return answer(ticket, kept.reply);
+        streams.set(outId, { relay: kept, box });
+        return answer(ticket, `FT1 open ${outId} ${kept.reply}`);
+      }
       const target = phones.find((p) => p.dest === dest || p.b32 === dest);
       if (!target || target.off) return answer(ticket, "FT1 unreachable");
       const inId = `i${(streamSeq += 1)}`;
@@ -89,18 +136,28 @@ globalThis.Tomato = {
     const link = streams.get(id);
     if (!link) return false;
     if (net.dropChunk && line.startsWith("FT1 chunk ") && net.dropChunk(line)) return true; // lost on the way
+    if (lost(line)) return true;
+    if (link.relay) {
+      link.box.seen.push(line);
+      setTimeout(() => link.relay.line(line), ordered(link));
+      return true;
+    }
     setTimeout(() => {
       const prev = active;
       on(link.to);
       link.to.stream(link.peer, line);
       on(prev);
-    }, net.latencyMs);
+    }, ordered(link));
     return true;
   },
   i2pStreamClose(id) {
     const link = streams.get(id);
     if (!link) return;
     streams.delete(id);
+    if (link.relay) {
+      setTimeout(() => link.relay.end?.(), net.latencyMs);
+      return;
+    }
     streams.delete(link.peer);
     setTimeout(() => {
       const prev = active;

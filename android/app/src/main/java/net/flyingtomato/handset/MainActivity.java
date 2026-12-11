@@ -440,6 +440,12 @@ public class MainActivity extends Activity {
             return i2p.statusJson();
         }
 
+        /** The router's bandwidth class (L, O or P) from the page's measurements. Restarts the router only on a change. */
+        @JavascriptInterface
+        public String i2pBandwidth(String cls) {
+            return i2p.setBandwidth(cls);
+        }
+
         @JavascriptInterface
         public String dinsAdmin(String dest, String path, String body) {
             if (seeds.leaves(path) || seeds.leaves(body)) return "{\"error\":\"Refused.\"}";
