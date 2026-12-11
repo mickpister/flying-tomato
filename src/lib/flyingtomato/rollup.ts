@@ -14,6 +14,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { canon, cardBindingsOk, childOf, isHex, lines, normHandle, normPhone, seal, tokenAndSeal, unseal } from "./contract.mjs";
+import { nodeLines } from "./nodeid.mjs";
 import { readBook } from "./phonebook.ts";
 import { isRecord, keepRead, keepWrite } from "./keep.ts";
 import { signRoll2, verifyRoll2 } from "./keyroll.ts";
@@ -177,7 +178,9 @@ function assemblePut(self: Self, listed: boolean, commitment: string, context: s
     r.sealP = seal(p.sealKey, canon(card));
   }
   const sig = bytesToHex(ed25519.sign(utf8ToBytes(lines.discover(r as never)), hexToBytes(self.edSecret)));
-  return { mode: "put", ...r, sig, ...(prev ? { prev } : {}) };
+  // Going private: a signed withdrawal, so joined containers drop any listed copy of this phone too.
+  const withdraw = listed ? undefined : { ts, sig: bytesToHex(ed25519.sign(utf8ToBytes(nodeLines.withdraw(self.edPub, ts)), hexToBytes(self.edSecret))) };
+  return { mode: "put", ...r, sig, ...(prev ? { prev } : {}), ...(withdraw ? { withdraw } : {}) };
 }
 
 export type Outcome = { reached: number; asked: number; error?: string };

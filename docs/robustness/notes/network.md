@@ -84,6 +84,68 @@ Pure functions, noble only. A test in each repo proves the two copies match.
   format and stamp line; they do not go through the sha256 record store.
 - Test: container `tests/federation.test.mjs` "names travel between joined containers that passed the seeding check".
 
+
+## Round 2: the ledger, the key server, first-seen by peers, withdrawals, online count
+
+### DAG ledger and network id (nodeid.mjs, fednet.mjs)
+- Every replicated record is a DAG entry `{ id, kind, bid, parents, seen, body }`, stored at `DATA/dag/<id>.json`.
+  `bid = sha256(canon({kind, body}))`, `id = sha256(canon({kind, bid, parents}))`, `parents` = sorted ids of the
+  heads it was built on (at most 8). The stamp `seen = { node, n, at, sig }` is signed by the node's EPOCH-n key over
+  `flying-tomato-node-seen-v2|id|n|at`, and `at` must fall inside epoch n of that node's chain. Old epoch secrets are
+  deleted on rotation, so an honest node cannot stamp into a past epoch.
+- Kinds: `genesis` (a node's genesis record; the only entries with no parents: the roots), `chain`, `observed`,
+  `keys`, `disc` (listed only), `withdraw`, `sealed-keys`, plus anything `registerKind` adds.
+- Import (`admitEntry`): id recomputed, parent list sorted and unique, stamp against the stamper's chain and epoch,
+  every parent held (missing parents are fetched from the same peer, else the entry waits), never stamped before a
+  parent, body hashes to `bid` and verifies. A kind this container does not run is kept as an entry without a body.
+- The ledger only grows. Superseded or losing claims stay as entries, not live. A withdrawn listing keeps its entry
+  and loses its body.
+- Network id = `networkId(genesis)` = sha256(canon(network genesis record)). `GET /v1/health` `net.id`, `/v1/card`
+  `networkId`. `POST /v1/discover {mode:"path", id}` -> `{ path, root, chains, networkId, onNetwork }`, checked by
+  `verifyPath`. Records accepted before a container joined anchor to its own genesis (onNetwork false).
+- Phone: `checkPath(dest, id)` in fullnode.ts.
+
+### Key server
+- `keyserverKeys(kind "h"|"p", value)` -> `{ tk, key }`, from the same scrypt as discovery but with their own labels
+  ("flying-tomato-ks-tok-v1", "flying-tomato-ks-seal-v1"), so they cannot be matched to discovery tokens.
+- `sealKeyRecord(self, ks, payload, net)`: outer `{ v, tk, pub, net, sealed, ts, sig }` signed by a per-token key derived
+  from the person's ed25519 secret (records under name and number cannot be linked); inside the seal `edPub`, the
+  payload `{ card, certs }` and the person's signature binding the per-token key. `openKeyRecord(body, ks)`.
+- `/v1/discover` `ks-put {record}` (record `net` must be a network id this container knows), `ks-find {tk}`.
+  First seen wins per token; the same per-token key may update it.
+- Keyring certificates go to the key server only inside this seal. Phone: `publishSealedKeys`, `lookupSealedKeys`,
+  Node screen "Key server" (certificates only when the person ticks the box).
+
+### First-seen counted by peers
+- `observed` records: `{ subject, observer, at, sig }` by the observer's long-term key; the first one per pair stays.
+  A container observes a peer when it first joins or syncs with it.
+- `peerFirstSeen(node)`: earliest observation by this container or its joined peers, never by the node itself, not
+  before the observer's or the subject's genesis. `/v1/health` `node.firstSeen`, `/v1/card?chain=1` `observations`
+  and `observerChains` (the phone checks them with `firstSeenBy`). `/v1/discover {mode:"first-seen", nodePub|edPub}`.
+- Devices: first entry's stamp, floored at the stamping container's peer-counted first-seen (`confirmed` false while
+  no peer has seen that container).
+- Names: `names.useNetwork` now also gets `firstSeen(node)`, and names.mjs compares stamps floored at it (small edit
+  in names.mjs: `counted`/`wins`). `bornAt` is the peer-counted first-seen, else the genesis.
+
+### Signed withdrawals
+- `withdraw` records `{ edPub, ts, sig, how }`: `how:"drop"` signs `lines.drop` (the existing drop), `how:"private"`
+  signs `flying-tomato-withdraw-v1|edPub|ts`. The phone's private put now carries `withdraw: { ts, sig }` (rollup.ts).
+  On import a container untracks the listed copy, drops the body of every earlier listed entry for that key, and
+  refuses later imports of older listed copies.
+
+### Online count
+- `/v1/discover {mode:"anon-beat", tok, e, pow}`: `tok = anonToken(edSecret, e)`, `e = anonEpoch()` (global 7-day
+  epochs). A new token needs a 16-bit work proof (`mineAnon`). Kept only as token -> last beat.
+- `/v1/discover {mode:"online"}` -> `{ total, listed: ["@name"], anonymous, containers }` across this container and
+  its joined peers (`{peer:true}` gives the raw per-container summary). Listed people counted once by key, private
+  phones once by token. Phone: `onlineCount`, `anonBeat` (directory.ts sends it while private), People screen.
+
+### Open, for the owner (round 2)
+- Anonymous beats can be inflated by anyone willing to pay a 16-bit work proof per fake phone per epoch. A blind
+  signature issued by a container that knows the phone would stop that, at the cost of more machinery.
+- A container that keeps an old epoch key can still forge a ledger branch hung under its own early root. Peers floor
+  its first-seen and its devices' first-seen at their own observations, so the backdating does not count.
+
 ## Decisions taken here
 
 - Epoch length 7 days (`EPOCH_MS`). The chain only requires epochs in time order, not 7 days apart, so a container
@@ -105,10 +167,6 @@ Pure functions, noble only. A test in each repo proves the two copies match.
 
 ## Open, for the owner
 
-- A phone that switches from listed to private, or drops its listing, is withdrawn on its own container only. Joined
-  containers keep the listed copy until it is replaced or forgotten (30 days without a beat on that container). A
-  signed "withdraw" record that propagates would close this.
 - Keyring certificates (who vouched for whom) are not published to the network: they reveal who talks to whom.
   `verifyRecord` could add a "cert" kind if the owner wants that trade.
-- Backdated genesis (above). A stricter rule would count a node's age from the first time a joined peer saw it.
 - The production SAM dialer (`samHttp`, `samLine` in server.mjs) has no live I2P test here; tests use the dialer seam.

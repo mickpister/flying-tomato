@@ -1,5 +1,8 @@
 import { useState } from "react";
-import { ageWords, canEditJoin, challengeSeed, joinStatus, knownNode, nodeReport, syncNow, type NetStatus, type NodeReport, type SeedCheck } from "@/lib/flyingtomato/fullnode";
+import { boundSelf } from "@/lib/flyingtomato/directory";
+import { entries } from "@/lib/flyingtomato/keyring";
+import { readSeeds } from "@/lib/flyingtomato/seeds";
+import { ageWords, canEditJoin, challengeSeed, lookupSealedKeys, publishSealedKeys, joinStatus, knownNode, nodeReport, syncNow, type NetStatus, type NodeReport, type SeedCheck } from "@/lib/flyingtomato/fullnode";
 import { Button, Card } from "./ui";
 
 const short = (s: string) => (s.length > 16 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s);
@@ -63,7 +66,12 @@ export function NodeNetwork({ dest, token }: { dest: string; token: string }) {
       {report ? (
         report.ok ? (
           <ul className="mt-3 grid gap-1 text-sm text-fg">
-            <li>Online since {new Date(report.genesisAt).toLocaleDateString()} ({ageWords(report.ageMs)})</li>
+            <li>
+              {report.firstSeenAt !== null
+                ? `First seen by its peers ${new Date(report.firstSeenAt).toLocaleDateString()} (${ageWords(Date.now() - report.firstSeenAt)}, counted by ${report.observedBy} peer${report.observedBy === 1 ? "" : "s"})`
+                : "Not yet seen by any joined peer"}
+            </li>
+            <li className="text-muted">Its own claim: started {new Date(report.genesisAt).toLocaleDateString()} ({ageWords(report.ageMs)})</li>
             <li>Epoch {report.epoch}</li>
             <li>Node {short(report.nodePub)} · child {short(report.child)}</li>
             <li>
@@ -75,6 +83,7 @@ export function NodeNetwork({ dest, token }: { dest: string; token: string }) {
               Network started {new Date(report.networkGenesisAt).toLocaleDateString()}
               {report.networkGenesisChecked ? " (checked)" : " (only this container's own start could be checked)"}
             </li>
+            {report.networkId ? <li>Network id {short(report.networkId)}</li> : null}
             <li>{report.records} shared records · {report.pieces} pieces, {report.cells} cells held</li>
           </ul>
         ) : (
@@ -168,6 +177,75 @@ export function NodeNetwork({ dest, token }: { dest: string; token: string }) {
         </div>
       ) : null}
       {note ? <p className="mt-2 text-sm text-muted">{note}</p> : null}
+      <KeyServer dest={where} />
     </Card>
+  );
+}
+
+/**
+ * The key server: this person's public keys, sealed under their @name and number, kept by every joined container.
+ * Only someone who already knows the name or number can find and open them. Certificates go only if chosen.
+ */
+function KeyServer({ dest }: { dest: string }) {
+  const [withCerts, setWithCerts] = useState(false);
+  const [who, setWho] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function run(work: () => Promise<string>) {
+    if (!dest) {
+      setNote("Enter your container's destination above first.");
+      return;
+    }
+    setBusy(true);
+    try {
+      setNote(await work());
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : "The container did not answer.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-4">
+      <h3 className="text-sm text-fg">Key server</h3>
+      <p className="mt-1 text-sm text-muted">
+        Your public keys, sealed under your @name and your number, on every joined container. Nobody can list them; only someone who already knows your name or number can open them.
+      </p>
+      <label className="mt-2 flex items-center gap-2 text-sm text-fg">
+        <input type="checkbox" checked={withCerts} onChange={(event) => setWithCerts(event.target.checked)} />
+        Include the certificates my contacts signed for me (it shows who vouched for you to anyone who knows your name)
+      </label>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <Button disabled={busy} onClick={() => void run(async () => {
+          const self = boundSelf();
+          if (!self) throw new Error("Open your account first.");
+          const certs = withCerts ? entries().map((e) => e.received).filter(Boolean) : [];
+          const card = { handle: self.handle, displayName: self.displayName, edPub: self.edPub, xPub: self.xPub, kemPub: self.kemPub };
+          const put = await publishSealedKeys(dest, self, { card, certs });
+          return `Sealed keys published under ${put === 2 ? "your @name and your number" : "your @name"}${certs.length ? `, with ${certs.length} certificate${certs.length === 1 ? "" : "s"}` : ""}.`;
+        })}>
+          Publish my sealed keys
+        </Button>
+      </div>
+      <label className="mt-3 block text-sm text-fg">
+        Look up keys by @name or number
+        <input value={who} onChange={(event) => setWho(event.target.value)} className="mt-1 w-full rounded-full border border-line bg-raised px-3 py-2 text-sm" />
+      </label>
+      <div className="mt-2">
+        <Button variant="quiet" disabled={busy || !who.trim()} onClick={() => void run(async () => {
+          const digits = who.replace(/\D/g, "");
+          const byNumber = digits.length >= 10 && !/[a-z]/i.test(who.replace(/^@/, ""));
+          const found = await lookupSealedKeys([dest, ...readSeeds().map((s) => s.dest).filter((d) => d !== dest)], byNumber ? "p" : "h", byNumber ? digits : who.trim().replace(/^@/, "").toLowerCase());
+          if (!found) return "No sealed keys under that name or number on your containers.";
+          const certs = Array.isArray(found.payload.certs) ? found.payload.certs.length : 0;
+          return `Opened: key ${short(found.edPub)}${certs ? `, with ${certs} certificate${certs === 1 ? "" : "s"}` : ""}.`;
+        })}>
+          Look up
+        </Button>
+      </div>
+      {note ? <p className="mt-2 text-sm text-muted">{note}</p> : null}
+    </div>
   );
 }
