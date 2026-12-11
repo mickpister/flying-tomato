@@ -10,9 +10,9 @@
     "Commit and push after each verified batch; keep ANCHOR.json, CHANGELOG.md and WORKPLAN.json identical in both repos."
   ],
   "counts": {
-    "done": 71,
-    "partial": 16,
-    "open": 63
+    "done": 76,
+    "partial": 13,
+    "open": 61
   },
   "items": [
     {
@@ -61,15 +61,15 @@
       "id": 7,
       "area": "A. Invariants and governance",
       "title": "ANCHOR.json, CHANGELOG.md and WORKPLAN.json identical in both repos",
-      "status": "partial",
-      "acceptance": "a test in each repo compares the three files byte for byte with the sibling checkout"
+      "status": "done",
+      "evidence": "tests/governance.test.mjs in both repos: 'robustness docs and leak vectors are byte-identical to the ... repo's' compares ANCHOR.json, CHANGELOG.md, WORKPLAN.json, SCHEMATIC.md and tests/leak-vectors.json with the sibling checkout"
     },
     {
       "id": 8,
       "area": "A. Invariants and governance",
       "title": "Single command runs every check in each repo (npm test / npm run test:ft, typecheck:ft, JUnit)",
-      "status": "partial",
-      "acceptance": "phone package.json gets 'check' running typecheck:ft + test:ft; README documents ./gradlew testPhoneDebugUnitTest"
+      "status": "done",
+      "evidence": "phone package.json 'check' runs typecheck:ft then test:ft (tests/governance.test.mjs 'one command runs every phone check' also proves every tests/*.test.mjs is in test:ft); container 'npm test' runs all three test files; README.md 'Checks' documents ./gradlew testPhoneDebugUnitTest"
     },
     {
       "id": 9,
@@ -82,15 +82,16 @@
       "id": 10,
       "area": "A. Invariants and governance",
       "title": "Leak filter (LEAK regex) has one shared test vector across container, vault.ts and SeedGate.java",
-      "status": "open",
+      "status": "done",
+      "evidence": "tests/leak-vectors.json (21 vectors, identical in both repos): node tests/governance.test.mjs checks server.mjs LEAK (exported, regex source asserted unchanged); phone tests/governance.test.mjs checks vault.ts phraseMaterial and assertClear; JUnit LeakTest.sharedVectorsAgree checks LeakRule.java, which SeedGate now delegates to",
       "acceptance": "tests/leak-vectors.json read by node tests and WireTest; all three agree on every vector"
     },
     {
       "id": 11,
       "area": "B. Identity anchored to the 24 words",
       "title": "Phone number derived from the phrase (HKDF allium/phone/v1), cannot be claimed by another phrase",
-      "status": "partial",
-      "acceptance": "Done: derivation (seed.ts) and first-key binding on a container (tests/server.test.mjs squat defence). Open: 10 digits from a hash collide by the birthday bound near 100,000 users. Identity stays the ed25519 key; decide and test how a second phrase with the same digits is told (lookup returns the first-registered key; registration says the number is taken and offers the next derived index), without changing existing numbers."
+      "status": "done",
+      "evidence": "Number derivation unchanged (seed.ts). Container keeps the first key that proved a number token; a second phrase whose 10 digits collide gets a plain 409 ('That phone number is already registered on this container to another key ... your number does not change'), shown on the People screen as 'You are not published yet. <reason>'. node tests/server.test.mjs 'discovery: a second phrase whose 10 digits collide is told plainly, and the first key keeps the number'. SCHEMATIC.md explains it."
     },
     {
       "id": 12,
@@ -501,9 +502,9 @@
     {
       "id": 70,
       "area": "E. Phone to phone over garlic routing",
-      "title": "Every phone relays for the network: transit opt-in with clear data and battery terms",
+      "title": "Phones relay only for their keyring contacts over streams; no general I2P transit (notransit stays true)",
       "status": "open",
-      "acceptance": "Node screen switch sets notransit=false and share%; default stays off on mobile data; router restarts with the new config"
+      "acceptance": "Folded together with item 140: relaying means forwarding PCH storm bulbs and offers hop by hop between keyring contacts over the phone's own streams. I2pNode keeps notransit=true. Closed when item 140 is closed."
     },
     {
       "id": 71,
@@ -964,7 +965,8 @@
       "id": 136,
       "area": "I. Other modules and egress",
       "title": "vault.ts / SeedGate.java / LEAK triplication reconciled",
-      "status": "open",
+      "status": "done",
+      "evidence": "See item 10. SeedGate.blocked and walletFile delegate to LeakRule.java, which follows vault.ts exactly (short tokens skipped, both wallet markers). The container LEAK regex is a different filter (addresses and scripts) and is checked against the 'address' column of the same vectors.",
       "acceptance": "see item 10"
     },
     {

@@ -38,6 +38,20 @@
     {
       "id": "D5",
       "text": "SAM accepts use SILENT=false on both sides: a silent accept sends no status line (verified on i2pd 2.49). The caller's destination line is read and discarded."
+    },
+    {
+      "id": "D6",
+      "text": "Phone numbers keep their derivation. A 10-digit collision between two different phrases is handled only at container registration: first key keeps the number token, the second is told plainly (409) and nobody's number changes. Identity stays the ed25519 key.",
+      "by": "owner clarification"
+    },
+    {
+      "id": "D7",
+      "text": "Item 70 redefined: phones relay only for their keyring contacts over their own streams; no general I2P transit (notransit=true stays). Folded with item 140 (PCH storm bulbs relayed between keyring contacts). The instruction named item 147 for the fold; 147 is the security review, so 140 was taken as the intended item.",
+      "by": "owner clarification"
+    },
+    {
+      "id": "D8",
+      "text": "One leak vector file (tests/leak-vectors.json) covers three filters: the container's LEAK regex (address column, regex unchanged), and the phone's phrase and wallet gate, now one rule in vault.ts and LeakRule.java (SeedGate delegates). SeedGate became slightly stricter: one- and two-letter tokens between dictionary words no longer reset the run, as in vault.ts."
     }
   ],
   "phases": [

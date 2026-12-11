@@ -52,3 +52,14 @@ Not verified: a real `i2pd`; Java compile of `MainActivity`/`I2pNode`; the commi
 | `direct.ts`, `notes.ts`, `directory.ts` | Both directions on every phone: ping, signed card swap, wire items. Notes, mail and files go straight to the other phone; a container mailbox is only the fallback. Locked phone keeps sealed items. One signature, one delivery, whichever path. Files over 30 KB in signed parts. Outbox with retry and per-message delivery state. Mail and private-room lines no longer swallow each other. |
 | Screens | Node: Phone to phone card (address, phrase anchor, on/off, new address). People: real online state and a Check that asks the phone itself. Chat bubbles: Sending, Reached their phone, Held by a container, Waiting (Send now), Not sent with the reason. Invite links swap keys directly first. Composer says when a file is too large. |
 | Tests | `tests/direct.test.mjs` (6, three against a real i2pd when one runs), `tests/p2p.test.mjs` (11, two phones, no container), JUnit `WireTest` (7). |
+
+## Governance, leak vectors and number collisions (items 7, 8, 10, 11, 70, 136)
+
+| Area | Change |
+|---|---|
+| `tests/governance.test.mjs` (both repos, new) | The robustness docs and `tests/leak-vectors.json` are compared byte for byte with the sibling checkout; workplan counts must match the items and every done item must name evidence. |
+| `tests/leak-vectors.json` (both repos, new) | 21 shared vectors. The container's `LEAK` (exported, regex unchanged and asserted), the phone's `vault.ts` and the Android `LeakRule.java` each agree on every one. |
+| `LeakRule.java` (new), `SeedGate.java` | The phrase and wallet gate moved into a pure class tested by JUnit `LeakTest`; it now follows `vault.ts` exactly (short tokens skipped, both wallet markers). |
+| `server.mjs` | A refused claim names what is taken. A second phrase whose 10 digits collide is told the number is registered to another key and that its own number does not change. |
+| `package.json` (phone) | `npm run check` runs typecheck and every test file. README documents the Gradle unit tests. |
+| Workplan | Item 70 redefined (relay only for keyring contacts; `notransit` stays true) and folded with item 140. |

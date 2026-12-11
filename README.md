@@ -53,6 +53,17 @@ The 24 words, the PIN, the password, and the private keys. They are not a field 
 
 The web bundle is built from `android/web` and packed into the Gradle project. Version name `0.01`. Package `net.flyingtomato.handset`.
 
+## Checks
+
+Every phone check, from the repository root:
+
+```sh
+npm run check            # typecheck:ft, then test:ft (all tests/*.test.mjs)
+cd android && ./gradlew testPhoneDebugUnitTest   # JVM tests of the bridge rules (WireTest, LeakTest)
+```
+
+`npm run test:ft` expects the container repository checked out beside this one (`../flying-tomato-node`); the tests that need it are skipped otherwise. The robustness plan and its evidence are in `docs/robustness/`.
+
 ## Help
 
 This is an early public tree. Review is welcome, especially where a mistake costs someone money or leaks an address.

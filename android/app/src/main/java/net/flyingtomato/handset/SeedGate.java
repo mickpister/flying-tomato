@@ -35,21 +35,7 @@ public final class SeedGate {
     public boolean blocked(String text) {
         if (text == null || text.isEmpty()) return false;
         if (!ready) return longEnough(text);
-        int run = 0;
-        String lower = text.toLowerCase();
-        StringBuilder token = new StringBuilder();
-        for (int i = 0; i <= lower.length(); i++) {
-            char at = i == lower.length() ? ' ' : lower.charAt(i);
-            if (at >= 'a' && at <= 'z') token.append(at);
-            else {
-                if (token.length() >= 3 && words.contains(token.toString())) {
-                    run += 1;
-                    if (run >= RUN) return true;
-                } else if (token.length() > 0) run = 0;
-                token.setLength(0);
-            }
-        }
-        return false;
+        return LeakRule.phrase(words, text);
     }
 
     /** Without the dictionary, twelve letter-tokens in a row are still refused. */
@@ -79,7 +65,7 @@ public final class SeedGate {
 
     /** The wallet file may be saved on this phone. It may not be shared or sent. */
     public boolean walletFile(String text) {
-        return text != null && text.contains("ALLIUM-WALLET-DAT");
+        return LeakRule.walletFile(text);
     }
 
     public boolean leaves(String text) {
