@@ -35,6 +35,25 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   (direct wire first, mailbox fallback). `pumpOnce` takes call notes out of the queue (`takeInvite`) and rings at
   once; they are accepted only from the keyring contact the packet names. Ringing through a mailbox waits for the
   next mailbox read (7 s throttle), and the screen says so.
+- **Seats are one-time tokens (owner decision).** The opener commits sha256 of one random token per seat it hands
+  out (`tokens` in the open hello); a join must present its seat's token, which is then spent. The ticket alone admits
+  nobody, so the container cannot reuse it. Seats rotate: whoever leaves or drops frees the seat. A seated person hands
+  a free seat on with `FT1 relay-seat <seat> <sha256(token)>` (accepted only for an empty seat) and tells the others
+  who holds it in a `seat` packet sealed under the room key. Phones map a seat to a person only from those sealed
+  grants, so a container that invents a seat, or replays a frame under another seat, is ignored (tested).
+- **Rejoin.** `rejoinGroup(id)` sends a sealed `rejoin` packet to the host and the other members (direct first,
+  mailbox fallback). The host answers when it is seated; otherwise the lowest seated member does. It is refused, with
+  a `decline` carrying a plain `reason`, when the person is blocked on the issuing phone (by address, or any blocked
+  address with the same root key), when `setEjectedCheck` says the network ejected them, or when no seat is free.
+  Otherwise the issuer hands their old seat back if it is free, else the lowest free one, with a fresh token and the
+  call key sealed for them; their phone answers it at once. Members can only issue for people who are their own
+  keyring contacts (a sealed invite needs the card); the host is a contact of everyone.
+- **Ejection hook for agent "names":** `setEjectedCheck((edPub, root?) => boolean)` in directory.ts. Default: nobody.
+  Register your signed-ejection check there when it lands; a local block always counts as well.
+- **Phone-hosted groups hold 4 (owner decision).** With no container (or `prefer: "direct"`), a group of more than
+  `STAR_MAX = 4` people, host included, is refused before anything is sent with `STAR_FULL`. A full container falls
+  back to phone hosting only when the group has 4 or fewer people. The group picker shows the cap that applies.
+  Through a container the host's hang-up just frees its seat; without one the host carries the call, so it ends it.
 - **Groups.** Up to 10 people, host included, sealed end to end and forwarded, never mixed by a server. With a
   container: one room, every frame sent to `*`. Without one (or when the container is full): the host's phone passes
   each member's packet to the others, and a member accepts a packet naming another sender only from the host of
@@ -48,7 +67,7 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   jitter is the RFC 3550 estimate, RTT comes from the stream pings, growth is added on each underrun and decays after
   clean playback. Missing frames are concealed with silence; a frame is never played late.
 - **Latency, honestly.** The call screen and the Node screen say calls arrive about half a second to a second and a
-  half late, to talk in turns, and that real-time gaming does not work over garlic routing.
+  half late, so talk in turns.
 
 ## Interfaces others can use
 
@@ -56,7 +75,9 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   `relay.ts` (`joinRelay`, `newTicket`, `sealFor`/`openFrom`, `probeContainer`, `RelayRefused`),
   `Stream.ping()` / `Stream.rtt` in stream.ts, `jitter.ts`, `callstatus.ts`.
 - directory.ts: `callStatus`, `callStatuses`, `subscribeCallStatus`, `clearCallStatus`, `placeGroupCall`,
-  `groupMembers`, `callRtt`, `pollCalls`. `CallPacket` gains optional `group`, `members`, `via`, `prefer`.
+  `groupMembers`, `callRtt`, `pollCalls`, `rejoinGroup`, `pastGroupIds`, `setGroupKey`, `setEjectedCheck`,
+  `STAR_MAX`, `STAR_FULL`. `CallPacket` gains optional `group`, `members`, `via` (with this seat's `token`), `prefer`,
+  `seat`, `member`, `reason`, and kinds `rejoin` and `seat`. relay.ts adds `seatPass` and `RelayLink.issue`.
 - Container: `relay.mjs` (`Relay`, `slotsFor`, `costOf`, `FULL`, `TOO_MANY`); server.mjs exports `voiceRelay` and
   `serveLines`. `voiceRelay` is the call relay on SAM line streams; it is separate from agent "network"'s
   `POST /v1/mailbox` mode `relay`, which delivers single signed wire items. Agent "network": a phone using a container as a relay for other traffic can reuse the same
@@ -70,4 +91,6 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   it is not probed on a timer, to keep idle containers quiet.
 - Phones measure their own upload from files they send and from probes. A phone that never sends a file and never
   presses "Measure" stays at class L.
+- A person who left still knows the room key and the call key; a new seat needs a fresh token, but the call is not
+  re-keyed when someone leaves.
 - Concealment is silence, not Opus packet-loss concealment; opusscript does not expose a PLC decode call.

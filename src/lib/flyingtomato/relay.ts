@@ -10,6 +10,7 @@
  * ciphertext. It cannot read, mix or change a frame; a frame it alters fails to open and is dropped.
  */
 import { gcm } from "@noble/ciphers/aes.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { noteRtt, noteThroughput } from "./bandwidth.ts";
 import { adoptStream, type Stream } from "./stream.ts";
@@ -22,18 +23,30 @@ export const MAX_SEATS = 10;
 
 /** A refusal the call screen shows as its own state. */
 export class RelayRefused extends TransportError {
-  readonly reason: "full" | "too-many" | "gone" | "refused";
-  constructor(reason: "full" | "too-many" | "gone" | "refused", message: string) {
+  readonly reason: "full" | "too-many" | "gone" | "seat" | "refused";
+  constructor(reason: "full" | "too-many" | "gone" | "seat" | "refused", message: string) {
     super("refused", message);
     this.reason = reason;
   }
 }
 
 /** What a caller puts in the sealed invite so the other person can find the room. */
-export type RelayTicket = { dest: string; ticket: string; key: string; seats: number };
+/**
+ * What a caller puts in a sealed invite so one person can take one seat: the room, its key, and that seat's one-time
+ * token. `tokens` (seat i at index i - 1) stays on the opener's phone; each invite carries only its own `token`.
+ */
+export type RelayTicket = { dest: string; ticket: string; key: string; seats: number; tokens?: string[]; token?: string };
+
+const hashOf = (hex: string) => bytesToHex(sha256(hexToBytes(hex)));
 
 export function newTicket(dest: string, seats: number): RelayTicket {
-  return { dest, ticket: bytesToHex(randomBytes(32)), key: bytesToHex(randomBytes(32)), seats };
+  const tokens = Array.from({ length: Math.max(0, seats - 1) }, () => bytesToHex(randomBytes(32)));
+  return { dest, ticket: bytesToHex(randomBytes(32)), key: bytesToHex(randomBytes(32)), seats, tokens };
+}
+
+/** The part of a ticket one person may have: no other seat's token. */
+export function seatPass(t: RelayTicket, seat: number, token = t.tokens?.[seat - 1]): RelayTicket & { seat: number } {
+  return { dest: t.dest, ticket: t.ticket, key: t.key, seats: t.seats, seat, ...(token ? { token } : {}) };
 }
 
 const b64 = (bytes: Uint8Array) => {
@@ -78,6 +91,7 @@ async function openLine(dest: string, hello: Record<string, unknown>, timeoutMs:
     const many = /^FT1 too-many (.*)$/.exec(answer);
     if (many) throw new RelayRefused("too-many", many[1] || TOO_MANY);
     if (/relay gone/.test(answer)) throw new RelayRefused("gone", "That call has ended on the container.");
+    if (/relay seat/.test(answer)) throw new RelayRefused("seat", "That seat was already used or was never handed out. Ask someone in the call to let you back in.");
     if (answer === "FT1 unreachable" || answer === "FT1 offline") throw new TransportError("unreachable", "The container did not answer.");
     if (answer === "FT1 busy") throw new TransportError("unreachable", "The container is busy. Try again in a moment.");
     throw new RelayRefused("refused", "The container did not take the call.");
@@ -89,6 +103,10 @@ export type RelayLink = {
   seat: number;
   seats: number;
   ticket: RelayTicket;
+  /** Seats occupied when this phone sat down, its own included. */
+  present: number[];
+  /** Hands a free seat to someone with a fresh one-time token, and returns the token for their sealed invite. */
+  issue(seat: number): string;
   /** Seals and sends one line to a seat, or to every other seat with "*". */
   send(to: number | "*", plain: string): boolean;
   close(): void;
@@ -109,8 +127,12 @@ export async function joinRelay(
   timeoutMs = 90_000,
 ): Promise<RelayLink> {
   if (t.seats > MAX_SEATS || seat >= MAX_SEATS) throw new RelayRefused("too-many", TOO_MANY);
-  const hello = seat === 0 ? { relay: "open", ticket: t.ticket, seats: t.seats } : { relay: "join", ticket: t.ticket, seat };
-  const { stream } = await openLine(t.dest, hello, timeoutMs);
+  const hello =
+    seat === 0 && t.tokens
+      ? { relay: "open", ticket: t.ticket, seats: t.seats, tokens: t.tokens.map(hashOf) }
+      : { relay: "join", ticket: t.ticket, seat, token: t.token };
+  const { stream, reply } = await openLine(t.dest, hello, timeoutMs);
+  const present = (/^FT1 stream-ok relay \d+ \d+ ([\d,]+)$/.exec(reply)?.[1] ?? String(seat)).split(",").map(Number);
   stream.listen((line) => {
     const m = /^FT1 relay (\d) (\S+)$/.exec(line);
     if (m) {
@@ -131,6 +153,12 @@ export async function joinRelay(
   return {
     seat,
     seats: t.seats,
+    present,
+    issue: (s) => {
+      const token = bytesToHex(randomBytes(32));
+      stream.send(`FT1 relay-seat ${s} ${hashOf(token)}`);
+      return token;
+    },
     ticket: t,
     stream,
     get closed() {

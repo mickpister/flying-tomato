@@ -20,8 +20,9 @@ import { keepRead, keepWrite } from "./keep";
 import { consistent, entries as keyringEntries, entryFor } from "./keyring";
 import { adoptStream, checkHello, openStream, signHello, type Stream } from "./stream";
 import { mayFetch, offer, receive, sealFile, serve, transferState, type FileRef } from "./files";
-import { MAX_SEATS, RelayRefused, TOO_MANY, joinRelay, newTicket, type RelayLink } from "./relay";
+import { MAX_SEATS, RelayRefused, TOO_MANY, joinRelay, newTicket, seatPass, type RelayLink } from "./relay";
 import type { CallPhase, CallRoute, CallStatus, CallVia } from "./callstatus";
+import { readBlocked } from "./presence";
 import { acceptDirect, pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
@@ -38,7 +39,7 @@ const CALL_KIND = 30429;
 
 export type CallPacket = {
   /** decline and busy answer an offer; they were added after 0.01 and older phones ignore them. */
-  kind: "offer" | "answer" | "frame" | "hangup" | "decline" | "busy";
+  kind: "offer" | "answer" | "frame" | "hangup" | "decline" | "busy" | "rejoin" | "seat";
   from: string;
   /** An address, or "*" for everyone in a group call. */
   to: string;
@@ -48,6 +49,11 @@ export type CallPacket = {
   members?: string[];
   /** The relay room, on an offer that goes through a container. Only inside a sealed invite. */
   via?: CallVia;
+  /** On "seat": the seat handed on and who now holds it. */
+  seat?: number;
+  member?: string;
+  /** On "decline" of a rejoin: why, in words the call screen shows. */
+  reason?: string;
   /** This phone only: which path to try. Never sent. */
   prefer?: "direct" | "relay";
   fromName?: string;
@@ -1145,8 +1151,51 @@ const callOpening = new Map<string, CallPacket[]>();
 type Leg = { peer: string; route?: CallRoute; via?: CallVia; relay?: RelayLink; seatOf?: string[] };
 /** One-to-one calls by the other person's address. */
 const legs = new Map<string, Leg>();
-type Group = { id: string; host: string; members: string[]; via?: CallVia; relay?: RelayLink; route?: CallRoute };
+/**
+ * A group call. `members` is seat order (host at 0); a seat rotates: when someone leaves or drops it frees, and the
+ * host or a seated member hands it to whoever asks to come back (rejoin). `everyone` is who was ever in the call.
+ */
+type Group = {
+  id: string;
+  host: string;
+  members: string[];
+  everyone: Set<string>;
+  via?: CallVia;
+  relay?: RelayLink;
+  route?: CallRoute;
+  /** The call key (hex), kept so a rejoining person can be given it sealed for them. */
+  key?: string;
+  /** Relayed: seats occupied now, as the container reports them. */
+  present: Set<number>;
+  /** People who hung up or declined. */
+  away: Set<string>;
+  /** Seats handed out and not yet taken, with when. */
+  pending: Map<number, number>;
+};
 const groups = new Map<string, Group>();
+/** Groups this phone left, so it can ask to come back. */
+const pastGroups = new Map<string, { host: string; members: string[]; route?: CallRoute }>();
+
+/** A group carried by the host's phone, with no container, holds at most this many people. */
+export const STAR_MAX = 4;
+export const STAR_FULL = `A group call without a container holds up to ${STAR_MAX} people, you included, because everyone's audio goes through your phone. Add a container on the Node screen for up to ${MAX_SEATS}.`;
+
+type Ejected = (edPub: string, root?: string) => boolean;
+let ejectedCheck: Ejected = () => false;
+/** Lets the network's signed ejection records (agent "names") decide who may not rejoin a call. */
+export function setEjectedCheck(fn: Ejected | null): void {
+  ejectedCheck = fn ?? (() => false);
+}
+
+/** Why someone may not come back into a call: blocked here (by address or by the same root key), or ejected. */
+function rejoinBar(address: string): string | null {
+  const blocked = readBlocked();
+  const card = cardFor(address);
+  if (blocked.includes(address)) return "The host does not let you back into this call.";
+  if (card?.root && blocked.some((other) => cardFor(other)?.root === card.root)) return "The host does not let you back into this call.";
+  if (card && ejectedCheck(card.edPub, card.root)) return "You were removed from the network, so you cannot rejoin this call.";
+  return null;
+}
 
 const statusListeners = new Set<() => void>();
 const statuses = new Map<string, CallStatus>();
@@ -1323,12 +1372,12 @@ function relayLine(seatOf: string[] | undefined, from: number, plain: string): v
 }
 
 /** Opens a room on the first container that has a slot. Throws the last refusal when every one is full. */
-async function openRoom(seats: number, seatOf: () => string[] | undefined, onEnd: () => void): Promise<RelayLink> {
+async function openRoom(seats: number, seatOf: () => string[] | undefined, onEnd: () => void, onSeat: (seat: number, here: boolean) => void = () => undefined): Promise<RelayLink> {
   let last: unknown = new RelayRefused("refused", "There is no container to carry the call.");
   for (const dest of relayHomes()) {
     try {
       const ticket = newTicket(dest, seats);
-      return await joinRelay(ticket, 0, (from, plain) => relayLine(seatOf(), from, plain), () => undefined, onEnd);
+      return await joinRelay(ticket, 0, (from, plain) => relayLine(seatOf(), from, plain), onSeat, onEnd);
     } catch (err) {
       last = err;
       if (err instanceof RelayRefused && err.reason === "too-many") break;
@@ -1384,7 +1433,7 @@ async function placeOffer(packet: CallPacket): Promise<void> {
   }
   legs.set(to, { peer: to, route: "relayed", relay, seatOf });
   try {
-    await sendInvite(to, { ...packet, via: { ...relay.ticket, seat: 1 }, members: seatOf });
+    await sendInvite(to, { ...packet, via: seatPass(relay.ticket, 1), members: seatOf });
     setStatus(to, { phase: "ringing", route: "relayed", outgoing: true });
   } catch (err) {
     relay.close();
@@ -1417,38 +1466,49 @@ async function sendRelayed(leg: Leg, packet: CallPacket): Promise<void> {
 // ---------------------------------------------------------------- groups
 
 /**
- * Starts a group call with up to MAX_SEATS - 1 other people. `offers` holds one offer per person, each carrying the
- * call key sealed for that person. Refuses an 11th person plainly, before anything is sent.
+ * Starts a group call. Through a container it holds up to MAX_SEATS people, host included; carried by this phone with
+ * no container, up to STAR_MAX. `offers` holds one offer per person, each carrying the call key sealed for them, and
+ * `key` is that call key (hex), kept so someone who drops can be let back in. Too many people are refused plainly,
+ * before anything is sent.
  */
-export async function placeGroupCall(members: string[], offers: Record<string, CallPacket>, prefer?: "direct" | "relay"): Promise<string> {
+export async function placeGroupCall(members: string[], offers: Record<string, CallPacket>, prefer?: "direct" | "relay", key?: string): Promise<string> {
   const others = [...new Set(members)].filter((m) => m !== callSelf);
   const id = bytesToHex(randomBytes(16));
-  if (others.length + 1 > MAX_SEATS) {
-    setStatus(id, { phase: "too-many", group: true, members: others.length + 1, outgoing: true, message: `${TOO_MANY} You picked ${others.length + 1} people, counting yourself.` });
+  const count = others.length + 1;
+  const base = { group: true, members: count, outgoing: true };
+  if (count > MAX_SEATS) {
+    setStatus(id, { ...base, phase: "too-many", message: `${TOO_MANY} You picked ${count} people, counting yourself.` });
     throw new RelayRefused("too-many", TOO_MANY);
   }
   if (others.length < 2) throw new TransportError("refused", "A group call is three or more people. Call one person directly.");
+  const viaContainer = prefer !== "direct" && relayHomes().length > 0;
+  if (!viaContainer && count > STAR_MAX) {
+    setStatus(id, { ...base, phase: "too-many", route: "direct", message: `${STAR_FULL} You picked ${count}.` });
+    throw new RelayRefused("too-many", STAR_FULL);
+  }
   const order = [callSelf, ...others];
-  const group: Group = { id, host: callSelf, members: order };
+  const group: Group = { id, host: callSelf, members: order, everyone: new Set(order), key, present: new Set([0]), away: new Set(), pending: new Map() };
   groups.set(id, group);
-  setStatus(id, { phase: "connecting", group: true, members: order.length, outgoing: true });
-  if (prefer !== "direct" && relayHomes().length > 0) {
+  setStatus(id, { ...base, phase: "connecting" });
+  if (viaContainer) {
     try {
-      group.relay = await openRoom(order.length, () => order, () => undefined);
-      group.via = { ...group.relay.ticket, seat: 0 };
+      group.relay = await openRoom(order.length, () => order, () => undefined, (seat, here) => seatMoved(group, seat, here));
+      group.via = seatPass(group.relay.ticket, 0);
       group.route = "relayed";
     } catch (err) {
-      if (prefer === "relay" || !(err instanceof RelayRefused) || err.reason === "too-many") {
-        failWith(id, err, { group: true, members: order.length, outgoing: true, route: "relayed" });
+      const full = err instanceof RelayRefused && err.reason === "full";
+      if (prefer === "relay" || !full || count > STAR_MAX) {
+        failWith(id, err, { ...base, route: "relayed" });
+        groups.delete(id);
         return id;
       }
-      // the container is full: carry the group through this phone instead
+      // the container is full and the group is small enough: carry it through this phone instead
     }
   }
   let reached = 0;
   for (const [seat, member] of order.entries()) {
     if (seat === 0) continue;
-    const offer: CallPacket = { ...offers[member]!, from: callSelf, to: member, group: id, members: order, ...(group.via ? { via: { ...group.via, seat } } : {}) };
+    const offer: CallPacket = { ...offers[member]!, from: callSelf, to: member, group: id, members: order, ...(group.relay ? { via: seatPass(group.relay.ticket, seat) } : {}) };
     try {
       if (group.relay) await sendInvite(member, offer);
       else (await openDirect(member)).send(`FT1 call ${sealedLine(offer)}`);
@@ -1460,16 +1520,127 @@ export async function placeGroupCall(members: string[], offers: Record<string, C
   group.route = group.relay ? "relayed" : "direct";
   if (reached === 0) {
     group.relay?.close();
-    setStatus(id, { phase: group.relay ? "failed" : "no-direct", group: true, members: order.length, outgoing: true, route: group.route, message: "Nobody in the group could be reached." });
+    groups.delete(id);
+    setStatus(id, { ...base, phase: group.relay ? "failed" : "no-direct", route: group.route, message: "Nobody in the group could be reached." });
     return id;
   }
-  setStatus(id, { phase: "ringing", group: true, members: order.length, outgoing: true, route: group.route, joined: 1 });
+  setStatus(id, { ...base, phase: "ringing", route: group.route, joined: 1 });
   return id;
 }
 
 /** The members of a group call this phone is in, host first. */
 export function groupMembers(id: string): string[] {
-  return groups.get(id)?.members.slice() ?? [];
+  return groups.get(id)?.members.slice() ?? pastGroups.get(id)?.members.slice() ?? [];
+}
+
+/** Keeps the call key of a group this phone answered, so it too can let someone back in. */
+export function setGroupKey(id: string, key: string): void {
+  const g = groups.get(id);
+  if (g) g.key = key;
+}
+
+function seatMoved(g: Group, seat: number, here: boolean): void {
+  if (seat >= (g.relay?.seats ?? MAX_SEATS)) return; // the container cannot invent seats the room does not have
+  if (here) {
+    g.present.add(seat);
+    g.pending.delete(seat);
+  } else g.present.delete(seat);
+}
+
+/** Whether this phone hands out seats right now: the host when it is in the call, else the lowest seated member. */
+function issuer(g: Group): boolean {
+  const mine = g.members.indexOf(callSelf);
+  if (!g.relay) return g.host === callSelf;
+  if (g.present.has(0)) return mine === 0;
+  return mine >= 0 && mine === Math.min(...g.present);
+}
+
+/** A free seat for someone coming back: their old one when it is free, else the lowest free one. */
+function freeSeat(g: Group, address: string, now = Date.now()): number {
+  for (const [seat, at] of g.pending) if (now - at > 90_000) g.pending.delete(seat);
+  const old = g.members.indexOf(address);
+  const free = (s: number) => !g.present.has(s) && !g.pending.has(s);
+  const seats = g.relay?.seats ?? STAR_MAX;
+  if (old > 0 && old < seats && free(old)) return old;
+  for (let s = 1; s < seats; s++) if (free(s)) return s;
+  return -1;
+}
+
+const refuse = (g: Group, to: string, reason: string) =>
+  void sendInvite(to, { kind: "decline", from: callSelf, to, group: g.id, reason, nonce: bytesToHex(randomBytes(8)) }).catch(() => undefined);
+
+/** Lets someone who left back in, when they are not barred and a seat is free. */
+async function letBackIn(g: Group, address: string): Promise<void> {
+  const bar = rejoinBar(address);
+  if (bar) return refuse(g, address, bar);
+  const card = cardFor(address);
+  if (!g.key || !card) return refuse(g, address, "This phone cannot let you back in. Ask the host.");
+  const envelope = sealHybrid(g.key, card.xPub, card.kemPub);
+  if (g.relay && !g.relay.closed) {
+    const seat = freeSeat(g, address);
+    if (seat < 0) return refuse(g, address, "Every seat in this call is taken. Try again when someone leaves.");
+    const token = g.relay.issue(seat);
+    g.pending.set(seat, Date.now());
+    g.members[seat] = address;
+    g.everyone.add(address);
+    // everyone else learns who holds the seat, sealed under the room key so the container cannot fake it
+    g.relay.send("*", sealedLine({ kind: "seat", from: callSelf, to: "*", group: g.id, seat, member: address, nonce: bytesToHex(randomBytes(8)) }));
+    const offer: CallPacket = { kind: "offer", from: callSelf, to: address, fromName: "", envelope, group: g.id, members: g.members.slice(), via: seatPass(g.relay.ticket, seat, token) };
+    await sendInvite(address, offer).catch(() => undefined);
+    return;
+  }
+  // carried by the host's phone: at most STAR_MAX people at once, the host and the person coming back included
+  const others = g.members.filter((m) => m !== callSelf && m !== address && !g.away.has(m));
+  if (others.length + 2 > STAR_MAX) return refuse(g, address, `Every place in this call is taken. ${STAR_FULL}`);
+  g.away.delete(address);
+  if (!g.members.includes(address)) g.members.push(address);
+  g.everyone.add(address);
+  try {
+    const offer: CallPacket = { kind: "offer", from: callSelf, to: address, fromName: "", envelope, group: g.id, members: g.members.slice() };
+    (await openDirect(address)).send(`FT1 call ${sealedLine(offer)}`);
+    for (const member of g.members) {
+      if (member === callSelf || member === address || g.away.has(member)) continue;
+      callStreams.get(member)?.send(`FT1 call ${sealedLine({ kind: "seat", from: callSelf, to: "*", group: g.id, seat: g.members.indexOf(address), member: address, nonce: bytesToHex(randomBytes(8)) })}`);
+    }
+  } catch {
+    g.away.add(address);
+  }
+}
+
+/**
+ * Asks to come back into a group call this phone left or dropped out of. The host, or a seated member when the host is
+ * away, hands over a fresh one-time seat. The answer is an offer (it rings, and the call screen picks it up) or a
+ * decline that says why.
+ */
+export async function rejoinGroup(id: string): Promise<void> {
+  const past = pastGroups.get(id);
+  if (!past) throw new TransportError("refused", "This phone was not in that call.");
+  setStatus(id, { phase: "connecting", group: true, members: past.members.length, outgoing: true, route: past.route });
+  const asks = past.route === "relayed" ? past.members.filter((m) => m !== callSelf) : [past.host];
+  let sent = 0;
+  for (const to of asks) {
+    try {
+      await sendInvite(to, { kind: "rejoin", from: callSelf, to, group: id, nonce: bytesToHex(randomBytes(8)) });
+      sent += 1;
+    } catch {
+      // that one did not answer; another seated person can still let this phone back in
+    }
+  }
+  if (sent === 0) setStatus(id, { phase: "failed", group: true, members: past.members.length, outgoing: true, route: past.route, message: "Nobody in the call could be reached." });
+  else setStatus(id, { phase: "ringing", group: true, members: past.members.length, outgoing: true, route: past.route, message: "Asked to be let back in." });
+}
+
+/** Groups this phone left and may ask to rejoin. */
+export function pastGroupIds(): string[] {
+  return [...pastGroups.keys()];
+}
+
+function leaveGroup(g: Group, phase: CallPhase, message?: string): void {
+  g.relay?.close();
+  groups.delete(g.id);
+  pastGroups.set(g.id, { host: g.host, members: g.members.slice(), route: g.route });
+  if (pastGroups.size > 20) pastGroups.delete(pastGroups.keys().next().value as string);
+  setStatus(g.id, { phase, group: true, members: g.members.length, route: g.route, ...(message ? { message } : {}) });
 }
 
 async function sendGroup(packet: CallPacket): Promise<void> {
@@ -1478,7 +1649,9 @@ async function sendGroup(packet: CallPacket): Promise<void> {
   if (g.via && (!g.relay || g.relay.closed)) {
     try {
       const members = g.members;
-      g.relay = await joinRelay(g.via, g.via.seat, (from, plain) => relayLine(members, from, plain));
+      g.relay = await joinRelay(g.via, g.via.seat, (from, plain) => relayLine(members, from, plain), (seat, here) => seatMoved(g, seat, here));
+      g.present = new Set(g.relay.present);
+      g.via = { ...g.via, token: undefined }; // spent: a reconnect needs a fresh seat
       g.route = "relayed";
     } catch (err) {
       failWith(g.id, err, { group: true, members: g.members.length, route: "relayed" });
@@ -1492,7 +1665,7 @@ async function sendGroup(packet: CallPacket): Promise<void> {
     g.relay.send(seat, line);
   } else if (g.host === callSelf) {
     for (const member of g.members) {
-      if (member === callSelf || (packet.to !== "*" && packet.to !== member)) continue;
+      if (member === callSelf || g.away.has(member) || (packet.to !== "*" && packet.to !== member)) continue;
       callStreams.get(member)?.send(`FT1 call ${line}`);
     }
   } else {
@@ -1507,12 +1680,9 @@ async function sendGroup(packet: CallPacket): Promise<void> {
     }
     stream.send(`FT1 call ${line}`);
   }
+  if (packet.kind === "answer") setStatus(g.id, { phase: "connected", group: true, members: g.members.length, route: g.route, outgoing: false, joined: Math.max(2, g.present.size) });
   const leaving = packet.kind === "hangup" || packet.kind === "decline";
-  if (leaving && (packet.to === "*" || g.host !== callSelf)) {
-    g.relay?.close();
-    groups.delete(g.id);
-    setStatus(g.id, { phase: packet.kind === "decline" ? "declined" : "ended", group: true, members: g.members.length, route: g.route });
-  }
+  if (leaving && (packet.to === "*" || g.host !== callSelf)) leaveGroup(g, packet.kind === "decline" ? "declined" : "ended");
 }
 
 /** What arrives for this phone's calls, from any path, after its sender has been checked. */
@@ -1520,19 +1690,61 @@ function noteArrival(packet: CallPacket): boolean {
   const g = packet.group ? groups.get(packet.group) : undefined;
   if (packet.group) {
     if (packet.kind === "offer" && !g && packet.to === callSelf && Array.isArray(packet.members)) {
-      if (packet.members.length > MAX_SEATS || packet.members[0] !== packet.from) return false;
-      groups.set(packet.group, { id: packet.group, host: packet.from, members: packet.members, via: packet.via, route: packet.via ? "relayed" : "direct" });
-      setStatus(packet.group, { phase: "ringing", group: true, members: packet.members.length, outgoing: false, route: packet.via ? "relayed" : "direct" });
+      const n = packet.members.length;
+      if (n > MAX_SEATS || (!packet.via && n > STAR_MAX)) return false;
+      const host = pastGroups.get(packet.group)?.host ?? packet.members[0]!;
+      if (!packet.members.includes(packet.from)) return false;
+      const seat = packet.via?.seat ?? packet.members.indexOf(callSelf);
+      if (packet.members[seat] !== callSelf) return false;
+      groups.set(packet.group, {
+        id: packet.group,
+        host,
+        members: packet.members.slice(),
+        everyone: new Set(packet.members),
+        via: packet.via,
+        route: packet.via ? "relayed" : "direct",
+        present: new Set(),
+        away: new Set(),
+        pending: new Map(),
+      });
+      const back = pastGroups.delete(packet.group);
+      setStatus(packet.group, { phase: "ringing", group: true, members: n, outgoing: false, route: packet.via ? "relayed" : "direct", ...(back ? { message: "You were let back in." } : {}) });
       return true;
     }
-    if (!g || !g.members.includes(packet.from)) return false;
-    const row = statuses.get(g.id);
-    if (packet.kind === "answer") setStatus(g.id, { phase: "connected", group: true, members: g.members.length, route: g.route, outgoing: row?.outgoing, joined: (row?.joined ?? 1) + 1 });
-    if (packet.kind === "hangup" && packet.from === g.host) {
-      g.relay?.close();
-      groups.delete(g.id);
-      setStatus(g.id, { phase: "ended", group: true, members: g.members.length, route: g.route });
+    if (!g) {
+      // a refusal of this phone's request to come back
+      const past = pastGroups.get(packet.group);
+      if (past && packet.kind === "decline" && packet.to === callSelf) {
+        setStatus(packet.group, { phase: "declined", group: true, members: past.members.length, outgoing: true, route: past.route, message: packet.reason ?? "You were not let back in." });
+      }
+      return false;
     }
+    if (packet.kind === "rejoin") {
+      if (packet.to !== callSelf || !g.everyone.has(packet.from)) return false;
+      if (issuer(g)) void letBackIn(g, packet.from);
+      return false;
+    }
+    if (!g.members.includes(packet.from)) return false;
+    if (packet.kind === "seat") {
+      // only someone already seated may hand a seat on; the line was sealed under the room key (or came from the host)
+      if (typeof packet.seat !== "number" || typeof packet.member !== "string" || packet.seat < 0 || packet.seat >= MAX_SEATS) return false;
+      g.members[packet.seat] = packet.member;
+      g.everyone.add(packet.member);
+      g.away.delete(packet.member);
+      return false;
+    }
+    const row = statuses.get(g.id);
+    if (packet.kind === "answer") {
+      g.away.delete(packet.from);
+      setStatus(g.id, { phase: "connected", group: true, members: g.members.length, route: g.route, outgoing: row?.outgoing, joined: (row?.joined ?? 1) + 1 });
+    }
+    // Without a container the host's phone carries the call, so its hang-up ends it. Through a container the host's
+    // seat just frees like anyone's, and the others carry on.
+    if (packet.kind === "hangup" && packet.from === g.host && packet.to === "*" && !g.relay && !g.via) {
+      leaveGroup(g, "ended");
+      return true;
+    }
+    if (packet.kind === "hangup" || packet.kind === "decline") g.away.add(packet.from);
     return true;
   }
   const leg = legs.get(packet.from);
@@ -1569,7 +1781,8 @@ function deliverCall(packet: CallPacket) {
   if (packet.to !== callSelf && !forGroup) return;
   // An offer is one call: anything still remembered from an earlier call with the same person is forgotten.
   if (packet.kind === "offer") forgetSeen(packet.group ?? packet.from);
-  const key = `${packet.group ?? packet.from}|${packetKey(packet)}${packet.kind === "offer" ? `:${packet.via?.ticket ?? JSON.stringify(packet.envelope ?? "").slice(0, 96)}` : ""}`;
+  const once = packet.kind === "offer" ? `:${packet.via?.token ?? packet.via?.ticket ?? JSON.stringify(packet.envelope ?? "").slice(0, 96)}` : packet.nonce && packet.kind !== "frame" ? `:${packet.nonce}` : "";
+  const key = `${packet.group ?? packet.from}|${packetKey(packet)}${once}`;
   if (callSeen.has(key)) return;
   callSeen.add(key);
   if (callSeen.size > 400) {

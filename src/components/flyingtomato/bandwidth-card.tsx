@@ -119,7 +119,7 @@ export function BandwidthCard() {
         </ul>
       ) : null}
       <p className="mt-2 text-sm text-muted">
-        A relayed call takes about 100 kbit/s of the container's upload. When every slot is taken, new calls are refused and running calls keep their quality. Calls over I2P arrive about half a second to a second and a half late; real-time gaming does not work over garlic routing.
+        A relayed call takes about 100 kbit/s of the container's upload. When every slot is taken, new calls are refused and running calls keep their quality. Calls over I2P arrive about half a second to a second and a half late, so talk in turns.
       </p>
     </Card>
   );

@@ -3,8 +3,7 @@
  * directory.ts sets the state; voice.tsx shows it. Nothing here touches the network.
  *
  * Honest about delay: a call over I2P is garlic-routed through several relays each way, so speech arrives roughly half a
- * second to a second and a half late. That is fine for talking in turns. Real-time gaming over garlic routing is not
- * supported.
+ * second to a second and a half late. That is fine for talking in turns.
  */
 export type CallPhase =
   | "idle"
@@ -22,7 +21,7 @@ export type CallPhase =
 export type CallRoute = "direct" | "relayed";
 
 /** Where the relay room is and how to get in: sent only inside an end-to-end sealed invite. */
-export type CallVia = { dest: string; ticket: string; key: string; seats: number; seat: number };
+export type CallVia = { dest: string; ticket: string; key: string; seats: number; seat: number; /** That seat's one-time token. */ token?: string };
 
 export type CallStatus = {
   /** The other person's address, or the group's id. */
@@ -38,10 +37,10 @@ export type CallStatus = {
   at: number;
 };
 
-export type CallAction = "hangup" | "retry" | "try-direct" | "try-relay" | "dismiss";
+export type CallAction = "hangup" | "retry" | "try-direct" | "try-relay" | "rejoin" | "dismiss";
 
 export const DELAY_NOTE =
-  "Calls over I2P arrive about half a second to a second and a half late. Talk in turns. Real-time gaming does not work over garlic routing.";
+  "Calls over I2P arrive about half a second to a second and a half late. Talk in turns.";
 
 /** Title, one line of detail, and the actions, for a status. Every phase has at least one action. */
 export function describeCall(s: Pick<CallStatus, "phase" | "route" | "outgoing" | "group" | "members" | "joined" | "message">): { title: string; detail: string; actions: CallAction[] } {
@@ -53,7 +52,8 @@ export function describeCall(s: Pick<CallStatus, "phase" | "route" | "outgoing" 
     case "connecting":
       return { title: "Connecting", detail: "Building a garlic-routed path. This can take several seconds.", actions: ["hangup"] };
     case "ringing":
-      if (s.outgoing === false) return { title: s.group ? "Group call" : "Incoming call", detail: `Ringing ${via}.`, actions: ["hangup"] };
+      if (s.outgoing === false) return { title: s.group ? "Group call" : "Incoming call", detail: s.message ? `${s.message} Ringing ${via}.` : `Ringing ${via}.`, actions: ["hangup"] };
+      if (s.group && s.message) return { title: "Asking to come back", detail: `${s.message} Someone in the call hands you a free seat if there is one.`, actions: ["dismiss"] };
       return {
         title: "Ringing",
         detail: s.route === "relayed" ? `Ringing ${who} through your container. Their phone can take up to 15 seconds to pick up the invite.` : `Ringing ${who}, phone to phone.`,
@@ -77,7 +77,8 @@ export function describeCall(s: Pick<CallStatus, "phase" | "route" | "outgoing" 
         actions: ["retry", "dismiss"],
       };
     case "declined":
-      return { title: "Declined", detail: s.group ? "You left the group call." : "They declined the call.", actions: ["retry", "dismiss"] };
+      if (s.group) return { title: s.outgoing && s.message ? "Not let back in" : "You left the group call", detail: s.message ?? "You can ask to come back while a seat is free.", actions: ["rejoin", "dismiss"] };
+      return { title: "Declined", detail: "They declined the call.", actions: ["retry", "dismiss"] };
     case "busy":
       return { title: "Busy", detail: "They are on another call. Try again in a while.", actions: ["retry", "dismiss"] };
     case "full":
@@ -87,7 +88,7 @@ export function describeCall(s: Pick<CallStatus, "phase" | "route" | "outgoing" 
         actions: ["try-direct", "retry", "dismiss"],
       };
     case "too-many":
-      return { title: "Group full", detail: s.message ?? "A group call holds up to 10 people. This one is full.", actions: ["dismiss"] };
+      return { title: "Group too large", detail: s.message ?? "A group call holds up to 10 people. This one is full.", actions: ["dismiss"] };
     case "failed":
       return {
         title: "Did not connect",
@@ -95,6 +96,7 @@ export function describeCall(s: Pick<CallStatus, "phase" | "route" | "outgoing" 
         actions: s.route === "direct" ? ["retry", "try-relay", "dismiss"] : ["retry", "try-direct", "dismiss"],
       };
     case "ended":
+      if (s.group) return { title: "You are out of the group call", detail: "The others may still be talking. Ask to come back while a seat is free.", actions: ["rejoin", "dismiss"] };
       return { title: "Call ended", detail: "The call key was wiped.", actions: ["retry", "dismiss"] };
   }
 }
@@ -104,5 +106,6 @@ export const ACTION_LABEL: Record<CallAction, string> = {
   retry: "Call again",
   "try-direct": "Try a direct call",
   "try-relay": "Try through my container",
+  rejoin: "Rejoin",
   dismiss: "Close",
 };

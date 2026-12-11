@@ -169,7 +169,7 @@ test("group fan-out: a room of 10 carries each sender's frame to the 9 others; t
   const t = C.relayc.newTicket(CONTAINER, 10);
   const got = Array.from({ length: 10 }, () => []);
   const links = [];
-  for (let seat = 0; seat < 10; seat++) links.push(await C.relayc.joinRelay(t, seat, (from, plain) => got[seat].push(`${from}:${plain}`)));
+  for (let seat = 0; seat < 10; seat++) links.push(await C.relayc.joinRelay(seat === 0 ? t : C.relayc.seatPass(t, seat), seat, (from, plain) => got[seat].push(`${from}:${plain}`)));
   assert.equal(box.relay.status().used, 45);
   await assert.rejects(C.relayc.joinRelay(t, 10, () => undefined), (err) => err.reason === "too-many" && err.message === "A group call holds up to 10 people. This one is full.");
   await assert.rejects(C.relayc.joinRelay(C.relayc.newTicket(CONTAINER, 11), 0, () => undefined), /up to 10 people/);
@@ -195,7 +195,7 @@ test("group fan-out: a room of 10 carries each sender's frame to the 9 others; t
 async function groupOfThree(route) {
   on(C);
   const offers = Object.fromEntries([D, E].map((p) => [p.address, { kind: "offer", from: C.address, to: p.address, fromName: "Cora", envelope: {} }]));
-  const id = await C.dir.placeGroupCall([D.address, E.address], offers, route === "direct" ? "direct" : undefined);
+  const id = await C.dir.placeGroupCall([D.address, E.address], offers, route === "direct" ? "direct" : undefined, CALL_KEY);
   assert.equal(C.dir.callStatus(id).phase, "ringing", JSON.stringify(C.dir.callStatus(id)));
   assert.equal(C.dir.callStatus(id).route, route === "direct" ? "direct" : "relayed");
   for (const p of [D, E]) {
@@ -218,21 +218,123 @@ async function groupOfThree(route) {
   assert.deepEqual(frames(C), ["d", "e"]);
   assert.deepEqual(frames(D), ["c", "e"]);
   assert.deepEqual(frames(E), ["c", "d"]);
-  on(C);
-  C.dir.pushCall({ kind: "hangup", from: C.address, to: "*", group: id });
-  await wait(100);
-  on(D);
-  assert.equal(D.dir.callStatus(id).phase, "ended");
+  return { id, frames };
 }
 
-test("a group of three through the container: every frame reaches the two others", { skip }, async () => {
-  await groupOfThree("relay");
+const CALL_KEY = "ab".repeat(32);
+const frameFrom = (p, id, ct) => {
+  on(p);
+  p.dir.pushCall({ kind: "frame", from: p.address, to: "*", group: id, seq: 9, nonce: "n", ct });
+};
+/** Lets the asking phone's request and the answer travel: both may wait in a mailbox. */
+async function settle(done, ...ps) {
+  for (let round = 0; round < 40 && !done(); round++) {
+    for (const p of ps) {
+      on(p);
+      await p.dir.pollCalls();
+    }
+    await wait(60);
+  }
+}
+
+test("a group of three through the container: every frame reaches the two others; leave and rejoin; blocked, ejected and spent tokens stay out", { skip }, async () => {
+  const { id, frames } = await groupOfThree("relay");
+  // ezra leaves: his seat frees, and the others carry on
+  on(E);
+  E.dir.pushCall({ kind: "hangup", from: E.address, to: "*", group: id });
+  await wait(80);
+  assert.equal(E.dir.callStatus(id).phase, "ended");
+  assert.deepEqual(E.calls.describeCall(E.dir.callStatus(id)).actions, ["rejoin", "dismiss"]);
+  const room = [...box.relay.rooms.values()].at(-1);
+  assert.deepEqual([...room.members.keys()].sort(), [0, 1]);
+  // the token ezra used is spent: he cannot walk back in with it
+  const oldVia = heard.get(E).find((x) => x.kind === "offer" && x.group === id).via;
+  await assert.rejects(E.relayc.joinRelay(oldVia, oldVia.seat, () => undefined), (err) => err.reason === "seat");
+
+  // he asks to come back; cora (the host) hands him a fresh seat
+  await E.dir.rejoinGroup(id);
+  const offersTo = () => heard.get(E).filter((x) => x.kind === "offer" && x.group === id);
+  await settle(() => offersTo().length > 1, C, D, E);
+  const back = heard.get(E).filter((x) => x.kind === "offer" && x.group === id).at(-1);
+  assert.notEqual(back.via.token, oldVia.token, "a fresh one-time token");
+  assert.equal(back.via.seat, 2, "his old seat, which was free");
+  on(E);
+  E.dir.pushCall({ kind: "answer", from: E.address, to: "*", group: id });
+  await wait(80);
+  assert.deepEqual([...room.members.keys()].sort(), [0, 1, 2]);
+  const before = frames(E).length;
+  frameFrom(D, id, "d2");
+  frameFrom(E, id, "e2");
+  await wait(120);
+  assert.equal(frames(E).length, before + 1);
+  assert.ok(frames(D).includes("e2") && frames(C).includes("e2"));
+
+  // the container cannot put someone in a seat: a sealed frame it replays as coming from a seat nobody handed out is
+  // dropped by every phone, and a join without a token is refused
+  const sealed = box.seen.filter((l) => l.startsWith("FT1 relay * ")).at(-1).split(" ")[3];
+  const heardAtD = heard.get(D).length;
+  room.members.get(1).send("FT1 relay-joined 5");
+  room.members.get(1).send(`FT1 relay 5 ${sealed}`);
+  room.members.get(1).send(`FT1 relay 0 ${sealed}`); // ezra's frame passed off as cora's
+  await wait(60);
+  assert.equal(heard.get(D).length, heardAtD, "nothing from a seat the phones did not hand out");
+  await assert.rejects(E.relayc.joinRelay({ ...oldVia, token: undefined }, 4, () => undefined), (err) => err.reason === "seat" || err.reason === "too-many");
+
+  // blocked by the host: ezra leaves again and is refused, in plain words
+  on(E);
+  E.dir.pushCall({ kind: "hangup", from: E.address, to: "*", group: id });
+  await wait(60);
+  on(C);
+  const presence = await C.load("presence.ts");
+  presence.setBlocked(E.address, true);
+  on(E);
+  await E.dir.rejoinGroup(id);
+  await settle(() => E.dir.callStatus(id).phase === "declined", C, D, E);
+  on(E);
+  assert.equal(E.dir.callStatus(id).phase, "declined");
+  assert.equal(E.dir.callStatus(id).message, "The host does not let you back into this call.");
+  assert.equal(E.calls.describeCall(E.dir.callStatus(id)).title, "Not let back in");
+  on(C);
+  presence.setBlocked(E.address, false);
+
+  // ejected by the network: the same, with its own reason
+  C.dir.setEjectedCheck((edPub) => edPub === E.self.edPub);
+  on(E);
+  await E.dir.rejoinGroup(id);
+  await settle(() => E.dir.callStatus(id).phase === "declined", C, D, E);
+  on(E);
+  assert.equal(E.dir.callStatus(id).message, "You were removed from the network, so you cannot rejoin this call.");
+  on(C);
+  C.dir.setEjectedCheck(null);
+
+  // through a container, the host's hang-up frees its seat; the others keep talking
+  C.dir.pushCall({ kind: "hangup", from: C.address, to: "*", group: id });
+  await wait(80);
+  on(D);
+  assert.equal(D.dir.callStatus(id).phase, "connected");
+  D.dir.pushCall({ kind: "hangup", from: D.address, to: "*", group: id });
+  await wait(60);
+});
+
+test("without a container a group holds 4 people, refused plainly before anything is sent", { skip }, async () => {
+  on(C);
+  const four = [D.address, E.address, "p1@flyingtomato", "p2@flyingtomato"];
+  await assert.rejects(C.dir.placeGroupCall(four, {}, "direct"), /without a container holds up to 4 people/);
+  const st = C.dir.callStatuses().find((s) => s.phase === "too-many" && s.route === "direct");
+  assert.match(st.message, /You picked 5\./);
+  assert.match(st.message, /Add a container on the Node screen for up to 10/);
 });
 
 test("a group of three with no container: the host's phone passes frames between its contacts", { skip }, async () => {
   // direct addresses now known to the host and from the members to the host
   for (const [x, y] of [[C, D], [C, E], [D, C], [E, C]]) contacts(x, y, true);
-  await groupOfThree("direct");
+  const { id } = await groupOfThree("direct");
+  // with no container the host's phone carries the call, so its hang-up ends it for everyone
+  on(C);
+  C.dir.pushCall({ kind: "hangup", from: C.address, to: "*", group: id });
+  await wait(100);
+  on(D);
+  assert.equal(D.dir.callStatus(id).phase, "ended");
 });
 
 test("the router's bandwidth class comes from measured upload, and changes only when the class does", { skip }, () => {
@@ -353,5 +455,5 @@ test("every call state has words and an action", { skip }, () => {
   }
   assert.equal(C.calls.describeCall({ phase: "connected", route: "direct" }).title, "Connected directly");
   assert.equal(C.calls.describeCall({ phase: "connected", route: "relayed" }).title, "Connected through your container");
-  assert.match(C.calls.DELAY_NOTE, /gaming does not work/);
+  assert.equal(C.calls.DELAY_NOTE, "Calls over I2P arrive about half a second to a second and a half late. Talk in turns.");
 });

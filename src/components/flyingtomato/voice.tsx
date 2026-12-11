@@ -12,6 +12,10 @@ import {
   clearCallStatus,
   joinCallRelay,
   placeGroupCall,
+  rejoinGroup,
+  setGroupKey,
+  STAR_FULL,
+  STAR_MAX,
   pushCall,
   searchDirectory,
   subscribeCallStatus,
@@ -21,6 +25,7 @@ import { JitterBuffer, type JitterStats } from "@/lib/flyingtomato/jitter";
 import { isLabAddress } from "@/lib/flyingtomato/mesh";
 import { openOpusLink, RING_AUDIO, type OpusLink, type RingMode } from "@/lib/flyingtomato/opus";
 import { MAX_SEATS } from "@/lib/flyingtomato/relay";
+import { homeSeeds } from "@/lib/flyingtomato/seeds";
 import { publishStorm, pullStorm } from "@/lib/flyingtomato/directory";
 import { contributionKbps, bandwidthBulb, noteBytes, readVoice, remember, resetStorm, voiceBulb, voicePlan } from "@/lib/flyingtomato/storm";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
@@ -127,6 +132,7 @@ export function Voice() {
   const status = useCallStatus(statusKey);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveRef = useRef<Live | null>(null);
+  const rejoining = useRef("");
   const earlyFrames = useRef<Extract<CallWire, { kind: "frame" }>[]>([]);
   const me = secrets ? `${secrets.handle}@flyingtomato` : "";
 
@@ -480,7 +486,7 @@ export function Voice() {
     }
     setLastGroup(addresses);
     setError("");
-    void placeGroupCall(addresses, offers, prefer)
+    void placeGroupCall(addresses, offers, prefer, bytesToHex(key))
       .then((id) => {
         setStatusKey(id);
         if (!ENDED.has(callStatus(id)?.phase ?? "")) begin("mic", id, key, id);
@@ -499,6 +505,7 @@ export function Voice() {
       const opened = openHybrid(offer.envelope, secrets.xSecret, secrets.kemSecret);
       const key = hexToBytes(opened);
       if (offer.group) {
+        setGroupKey(offer.group, bytesToHex(key)); // so this phone can let someone back in too
         postCall({ kind: "answer", from: me, to: "*", group: offer.group });
         setStatusKey(offer.group);
         begin(kind, offer.group, key, offer.group);
@@ -527,6 +534,11 @@ export function Voice() {
       else hangUp();
       return;
     }
+    if (action === "rejoin") {
+      rejoining.current = status.key;
+      void rejoinGroup(status.key).catch((err) => setError(err instanceof Error ? err.message : "That call cannot be rejoined."));
+      return;
+    }
     if (action === "dismiss") {
       clearCallStatus(status.key);
       setStatusKey("");
@@ -541,6 +553,14 @@ export function Voice() {
     placeCall("mic", prefer, target);
   }
 
+  // A seat handed back after "Rejoin" is picked up at once: the person already asked to come back.
+  useEffect(() => {
+    if (offer?.group && offer.group === rejoining.current) {
+      rejoining.current = "";
+      answer("mic");
+    }
+  }, [offer]);
+
   useEffect(() => {
     if (!offer || sessionStorage.getItem("tomato.call.pickup") !== "1") return;
     sessionStorage.removeItem("tomato.call.pickup");
@@ -548,6 +568,8 @@ export function Voice() {
   }, [offer]);
 
   const shown = status ? describeCall(status) : null;
+  const haveContainer = homeSeeds().length > 0;
+  const groupCap = haveContainer ? MAX_SEATS : STAR_MAX;
   const toggle = (address: string) => setPicked((list) => (list.includes(address) ? list.filter((item) => item !== address) : [...list, address]));
 
   return (
@@ -674,7 +696,10 @@ export function Voice() {
         <Card>
           <span className="mb-1.5 block text-xs font-medium tracking-wide text-muted uppercase">Group call</span>
           <p className="text-sm text-muted">
-            Up to {MAX_SEATS} people, you included. Audio is sealed end to end and forwarded, never mixed by a server: through your container when you have one, otherwise through your phone, which needs a strong upload.
+            {haveContainer
+              ? `Up to ${MAX_SEATS} people, you included, through your container.`
+              : `Up to ${STAR_MAX} people, you included. With no container, everyone's audio goes through your phone. Add a container on the Node screen for up to ${MAX_SEATS}.`}{" "}
+            Audio is sealed end to end and forwarded, never mixed by a server. Someone who drops out can rejoin while a seat is free.
           </p>
           <ul className="mt-2 grid gap-1">
             {circle.map((item) => (
@@ -686,7 +711,11 @@ export function Voice() {
               </li>
             ))}
           </ul>
-          {picked.length + 1 > MAX_SEATS ? <p className="mt-2 text-sm text-clay">That is {picked.length + 1} people with you. A group call holds up to {MAX_SEATS}.</p> : null}
+          {picked.length + 1 > groupCap ? (
+            <p className="mt-2 text-sm text-clay">
+              That is {picked.length + 1} people with you. {haveContainer ? `A group call holds up to ${MAX_SEATS}.` : STAR_FULL}
+            </p>
+          ) : null}
           <div className="mt-3">
             <Button disabled={running || picked.length < 2} onClick={() => placeGroup(picked)}>
               Group call ({picked.length + 1})

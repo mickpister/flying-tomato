@@ -10,7 +10,7 @@
  *
  * jitter is the RFC 3550 interarrival estimate, rtt the stream's measured round trip (stream.ts), and growth is added
  * after each underrun and decays while playback is clean. It keeps a call intelligible on a slow tunnel; it cannot
- * make garlic routing fast. Conversation over I2P has a noticeable delay, and real-time gaming is not supported.
+ * make garlic routing fast: conversation over I2P has a noticeable delay.
  */
 export const MIN_MS = 60;
 export const MAX_MS = 1500;
