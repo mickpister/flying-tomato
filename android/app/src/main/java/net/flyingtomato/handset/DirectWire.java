@@ -128,4 +128,29 @@ public final class DirectWire {
         int end = line.indexOf(' ', 4);
         return end < 0 ? line.substring(4) : line.substring(4, end);
     }
+
+    /**
+     * The i2pd bandwidth class, when the page asks for one the phone may use: L (32 KB/s), O (256 KB/s) or P
+     * (2048 KB/s). The page picks it from measured throughput (bandwidth.ts). Anything else is null.
+     */
+    public static String bandClass(String value) {
+        if (value == null) return null;
+        String v = value.trim();
+        return "L".equals(v) || "O".equals(v) || "P".equals(v) ? v : null;
+    }
+
+    /**
+     * The router's configuration. notransit=true whatever the class: a phone carries traffic for its own contacts
+     * only, never general I2P transit. An unknown class falls back to L.
+     */
+    public static String routerConf(String band, String logPath) {
+        String cls = bandClass(band);
+        return "ipv4=true\nipv6=false\nnotransit=true\nbandwidth="
+                + (cls == null ? "L" : cls)
+                + "\nnat=false\nupnp.enabled=false\n"
+                + "sam.enabled=true\nsam.address=127.0.0.1\nsam.port=7656\n"
+                + "log=file\nloglevel=warn\nlogfile="
+                + logPath
+                + "\ndaemon=false\n";
+    }
 }

@@ -98,4 +98,19 @@ public class WireTest {
         assertFalse(gate.admit(1001));
         assertTrue(gate.admit(61000));
     }
+
+    @Test
+    public void theBandwidthClassIsLOOrPAndTransitStaysOff() {
+        assertEquals("O", DirectWire.bandClass("O"));
+        assertEquals("P", DirectWire.bandClass(" P "));
+        assertEquals(null, DirectWire.bandClass("X"));
+        assertEquals(null, DirectWire.bandClass("L\nnotransit=false"));
+        assertEquals(null, DirectWire.bandClass(null));
+        for (String cls : new String[] {"L", "O", "P", "X", null}) {
+            String conf = DirectWire.routerConf(cls, "/data/i2pd.log");
+            assertTrue(conf.contains("\nnotransit=true\n"));
+            assertFalse(conf.contains("notransit=false"));
+            assertTrue(conf.contains("\nbandwidth=" + (DirectWire.bandClass(cls) == null ? "L" : cls) + "\n"));
+        }
+    }
 }
