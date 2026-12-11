@@ -10,9 +10,9 @@
     "Commit and push after each verified batch; keep ANCHOR.json, CHANGELOG.md and WORKPLAN.json identical in both repos."
   ],
   "counts": {
-    "done": 100,
+    "done": 105,
     "partial": 9,
-    "open": 41
+    "open": 40
   },
   "items": [
     {
@@ -392,7 +392,8 @@
       "id": 53,
       "area": "D. Introduction, acceptance and cross-signing",
       "title": "Lost ready note: re-send certificate when standing stays signed-by-me",
-      "status": "open",
+      "status": "done",
+      "evidence": "store.ts resendReady: while a contact's signature of this phone is missing, the pulse sends this phone's ready (with its certificate, marked again) every ten minutes, 12 times at most; a ready marked again is answered once per ten minutes with this phone's certificate; a ready from someone already mutual shows no second notice. tests/keyring.test.mjs 'both ready notes lost: after ten minutes each side sends its signature again and both end up mutual'.",
       "acceptance": "pulse re-sends ready with cert after 10 minutes if no cert received; test"
     },
     {
@@ -406,14 +407,16 @@
       "id": 55,
       "area": "D. Introduction, acceptance and cross-signing",
       "title": "Keyring view in Settings: list contacts, show both signatures, revoke",
-      "status": "open",
+      "status": "done",
+      "evidence": "src/components/flyingtomato/keyring-view.tsx on the People screen (discover.tsx): every signed contact with its standing, both signatures (shortened), and Withdraw signature with a confirm step. There is no separate Settings screen, so it sits with People (decision D12). tests/keyring.test.mjs renders it with react-dom/server.",
       "acceptance": "screen lists entries with standing; revoke removes entry and stops streams"
     },
     {
       "id": 56,
       "area": "D. Introduction, acceptance and cross-signing",
       "title": "Revocation note: tell a contact their certificate is withdrawn",
-      "status": "open",
+      "status": "done",
+      "evidence": "NetNote type revoke; store.revokeContact tells the contact, removes both certificates (keyring.removeEntry) and closes their streams (stream.closeStreamsWith); the receiver acts only when the wire item's signer is the key on file for that contact (note.signer set in receiveNotes). tests/keyring.test.mjs 'only the contact's own key can withdraw its signature...'.",
       "acceptance": "note type 'revoke' signed; receiver marks standing none; test"
     },
     {
@@ -441,7 +444,8 @@
       "id": 60,
       "area": "D. Introduction, acceptance and cross-signing",
       "title": "Block list honoured on every inbound path (notes, wire, streams, calls)",
-      "status": "open",
+      "status": "done",
+      "evidence": "directory.ts isBlocked (address or key, keys taken from card, keyring or phone book) checked on FT1 hello (not shown), card swap, wire, notes, drops, room lines, streams (calls and files) and lookups. tests/keyring.test.mjs 'a blocked person is refused on every inbound path: hello, card, wire, stream and lookup'.",
       "acceptance": "blocked address refused in directory handlers; test"
     },
     {
@@ -1092,6 +1096,37 @@
       "title": "WORKPLAN.json has no open items; ANCHOR next is empty",
       "status": "open",
       "acceptance": "final state"
+    },
+    {
+      "id": 151,
+      "area": "K. Owner decisions",
+      "title": "Ownership is possession of the 24 words; there is no handover of a container or an account",
+      "status": "open",
+      "acceptance": "Owner decision. Agent rsac records how ownership follows the phrase (owner key from allium/rsac/v1) and that no handover path exists; test that only the phrase's key acts as owner.",
+      "owner": "rsac"
+    },
+    {
+      "id": 152,
+      "area": "K. Owner decisions",
+      "title": "Key server: sealed zero-knowledge records in a DAG ledger under a network ID; first-seen counted by peers; signed withdrawals; online count from anonymous beats",
+      "status": "open",
+      "acceptance": "Owner decision. Agent network builds and tests it inside existing routes.",
+      "owner": "network"
+    },
+    {
+      "id": 153,
+      "area": "K. Owner decisions",
+      "title": "Community moderation of swarm shares: signed complaints from established identities; 10 distinct complaints in 30 days eject a share; a local block is always available",
+      "status": "open",
+      "acceptance": "Owner decision. Agent names builds and tests it; the local block works with no container.",
+      "owner": "names"
+    },
+    {
+      "id": 154,
+      "area": "F. Messages, files, calls and their screens",
+      "title": "Circles work phone to phone with no container: each member gets the circle and its letters over direct paths",
+      "status": "done",
+      "evidence": "store.ts shareCircle/takeCircleDrop: the circle (wraps only, never the key) and each sealed letter go to every member's own phone through publishDrop (direct first, mailbox only as fallback); a member opens the group key from its own wrap; the sender must be a signed contact, a member, and the wire signer. tests/circles.test.mjs (2 tests, no container)."
     }
   ]
 }

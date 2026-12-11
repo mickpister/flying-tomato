@@ -124,6 +124,8 @@ export type Handlers = {
   card(raw: unknown): string | null;
   /** A stream request with the id the native side gave it. True keeps the stream open. */
   stream?(raw: unknown, id: string): boolean;
+  /** False when the hello's @handle is on this phone's block list; the knock is then not shown. */
+  hello?(handle: string): boolean;
   /** A signed lookup from a contact. The answer body, or null to refuse. */
   ask?(raw: unknown): string | null;
 };
@@ -147,6 +149,7 @@ export function answerLine(line: string, h: Handlers, streamId = ""): string {
       case "ping":
         return h.present() ? "FT1 pong" : "FT1 away";
       case "hello":
+        if (h.hello && !h.hello(body.trim().replace(/^@/, "").split(/\s/)[0] ?? "")) return "FT1 accepted";
         scope().__i2pInbound?.(line.slice(0, 240));
         return "FT1 accepted";
       case "card": {

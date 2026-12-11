@@ -30,7 +30,7 @@ import {
   hexToBytes,
   wrapRoot,
 } from "./crypto";
-import { bindIdentity, fetchFileFrom, lastNoteRoute, shareFileTo, commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullDrops, pullNotes, syncListing, unbindIdentity, type PresenceHit } from "./directory";
+import { bindIdentity, fetchFileFrom, lastNoteRoute, shareFileTo, commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullSignedDrops, pullNotes, syncListing, unbindIdentity, type PresenceHit } from "./directory";
 import { hasReceipt, markReceipt, opener, pushNews, setOpener, takeNews, touchSeen } from "./delivery";
 import { createDirectoryContent, createMesh, isLabAddress } from "./mesh";
 import { announce, answerInvite as markInvite, askInvite, isPrivate, postDrop, readAnnouncements, readInvites, restoreDrops, silence, takeDrops, type Announcement, type Invite } from "./presence";
@@ -42,7 +42,8 @@ import { i2pInfo, i2pKeysFrom } from "./i2pkey";
 import { keepRead } from "./keep";
 import { BACKUP_INFO, bindBackupKey, unbindBackupKey } from "./backup";
 import { RSAC_INFO, bindRsacKey, unbindRsacKey } from "./rsac";
-import { KEYRING_INFO, acceptCertOfMe, bindKeyring, entryFor, signContact, unbindKeyring } from "./keyring";
+import { KEYRING_INFO, acceptCertOfMe, awaitingTheirCert, bindKeyring, entryFor, removeEntry, signContact, standing, unbindKeyring } from "./keyring";
+import { closeStreamsWith } from "./stream";
 import { cardFor } from "./rollup";
 import { isFileRef, openFile, type FileRef } from "./files";
 import { deriveRecord, importRecord, openWalletDat, sealWalletDat, sendNative, type PaymentProof, type WalletHistory } from "./wallets";
@@ -151,6 +152,8 @@ type State = {
   shareFile: (threadId: string, file: { name: string; mime: string; bytes: Uint8Array }, caption: string) => Promise<void>;
   setPin: (pin: string, password: string) => Promise<void>;
   pinLock: () => void;
+  /** Withdraws this phone's signature from a contact: tells them, drops both certificates, closes their streams. */
+  revokeContact: (address: string) => Promise<void>;
   unlockPin: (pin: string, password: string) => Promise<void>;
   unlockBio: (keyHex?: string) => void;
   confirmVault: (phrase: string, keyring: string, pin: string) => Promise<void>;
@@ -364,6 +367,115 @@ function publicCard(secrets: SessionSecrets): Announcement {
     at: Date.now(),
     listed: !isPrivate(),
   };
+}
+
+// ------------------------------------------------- circles, phone to phone
+
+/** What members are sent: the circle with every epoch's wraps, never a group key in the clear. */
+function circleShare(circle: Circle): string {
+  return JSON.stringify({ ft: "circle-v1", id: circle.id, name: circle.name, epochs: circle.epochs.map(({ keyHex: _k, ...rest }) => rest) });
+}
+
+function shareCircle(secrets: SessionSecrets, circle: Circle) {
+  const me = `${secrets.handle}@flyingtomato`;
+  const latest = circle.epochs[circle.epochs.length - 1];
+  const body = circleShare(circle);
+  for (const member of latest?.members ?? []) {
+    if (member === me || isLabAddress(member)) continue;
+    void publishDrop(secrets.edSecret, member, body).catch(() => undefined);
+  }
+}
+
+/**
+ * A circle definition or a circle letter from another member's phone. True when the drop was one (taken or refused);
+ * false sends it on to the mail reader. The sender is the key that signed the wire item, and it must be a signed
+ * contact who is a member of that circle.
+ */
+function takeCircleDrop(set: (partial: Partial<State>) => void, get: () => State, secrets: SessionSecrets, body: string, signer: string): boolean {
+  let parsed: { ft?: unknown; id?: unknown; name?: unknown; epochs?: unknown; letter?: unknown };
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return false;
+  }
+  if (parsed.ft !== "circle-v1" && parsed.ft !== "circle-letter-v1") return false;
+  const me = `${secrets.handle}@flyingtomato`;
+  const sender = get().peers.find((peer) => peer.trusted && peer.edPub === signer && entryFor(peer.address)?.edPub === signer);
+  if (!sender) return true;
+  const { circles, letters, peers } = get();
+  if (parsed.ft === "circle-v1") {
+    if (typeof parsed.id !== "string" || !/^circle-[0-9a-f]{1,32}$/.test(parsed.id) || typeof parsed.name !== "string" || !Array.isArray(parsed.epochs)) return true;
+    const known = circles.find((item) => item.id === parsed.id);
+    const knownTop = known?.epochs[known.epochs.length - 1];
+    if (knownTop && !knownTop.members.includes(sender.address)) return true;
+    const epochs: CircleEpoch[] = [...(known?.epochs ?? [])];
+    for (const raw of parsed.epochs as Omit<CircleEpoch, "keyHex">[]) {
+      if (!raw || typeof raw.n !== "number" || !Array.isArray(raw.members) || !Array.isArray(raw.wraps)) continue;
+      if (epochs.some((item) => item.n === raw.n) || !raw.members.includes(sender.address) || !raw.members.includes(me)) continue;
+      const wrap = raw.wraps.find((item) => item.address === me);
+      if (!wrap) continue;
+      try {
+        const opened = openHybrid(wrap.envelope, secrets.xSecret, secrets.kemSecret);
+        const m = /^group-key\|(\d+)\|([0-9a-f]{64})$/.exec(opened);
+        if (!m || Number(m[1]) !== raw.n) continue;
+        epochs.push({ n: raw.n, members: raw.members.map(String), wraps: raw.wraps, keyHex: m[2] as string });
+      } catch {
+        continue;
+      }
+    }
+    if (!epochs.length || epochs.length === (known?.epochs.length ?? 0)) return true;
+    epochs.sort((a, b) => a.n - b.n);
+    const circle: Circle = { id: parsed.id, name: known?.name ?? parsed.name.slice(0, 60), epochs };
+    const next = known ? circles.map((item) => (item.id === circle.id ? circle : item)) : [...circles, circle];
+    const dir = loadDirectory();
+    dir.circles = next;
+    saveDirectory(dir);
+    if (!known) pushNews(`${sender.name} added you to the circle ${circle.name}.`);
+    set({ circles: next, threads: buildThreads(secrets, peers, letters, next) });
+    return true;
+  }
+  const letter = parsed.letter as StoredLetter | undefined;
+  if (!letter || letter.kind !== "circle" || letter.from !== sender.address || typeof letter.id !== "string") return true;
+  const circle = circles.find((item) => item.id === letter.thread);
+  const epoch = circle?.epochs.find((item) => item.n === letter.groupEpoch);
+  if (!circle || !epoch || !epoch.members.includes(sender.address)) return true;
+  if (letters.some((item) => item.id === letter.id)) return true;
+  const clean: StoredLetter = { id: letter.id, kind: "circle", thread: circle.id, from: sender.address, to: circle.id, at: Number(letter.at) || Date.now(), hops: [], groupEpoch: epoch.n, groupNonce: String(letter.groupNonce), groupCt: String(letter.groupCt) };
+  const next = [...letters, clean];
+  const dir = loadDirectory();
+  dir.letters = next;
+  saveDirectory(dir);
+  set({ letters: next, threads: buildThreads(secrets, peers, next, circles) });
+  return true;
+}
+
+// A "ready" note can be lost. While a contact's signature of this phone has not arrived, this phone sends its own
+// again every ten minutes, a dozen times at most, marked "again" so the other side answers with theirs.
+const READY_KEY = "flyingtomato.ready.resend.v1";
+const READY_EVERY_MS = 10 * 60 * 1000;
+const READY_TRIES = 12;
+
+function readyLog(): Record<string, number> {
+  return readJson<Record<string, number>>(READY_KEY) ?? {};
+}
+
+function noteReady(key: string, at = Date.now()) {
+  const log = readyLog();
+  log[key] = at;
+  if (!key.startsWith("reply|")) log[`n|${key}`] = (log[`n|${key}`] ?? 0) + 1;
+  const keys = Object.keys(log);
+  for (const k of keys.slice(0, Math.max(0, keys.length - 400))) delete log[k];
+  writeJson(READY_KEY, log);
+}
+
+function resendReady(secrets: SessionSecrets, me: string, now = Date.now()) {
+  const log = readyLog();
+  for (const row of awaitingTheirCert()) {
+    if (now - row.at < READY_EVERY_MS) continue;
+    if (now - (log[row.address] ?? 0) < READY_EVERY_MS || (log[`n|${row.address}`] ?? 0) >= READY_TRIES) continue;
+    noteReady(row.address, now);
+    void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: row.address, cert: row.issued, again: true });
+  }
 }
 
 function onceNote(id: string, send: () => void) {
@@ -1137,6 +1249,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     dir.activePeer = chosen[0]?.address ?? null;
     dir.audit = [...dir.audit, audit("circle-formed", `${circle.name} epoch 1. Historical mail is not granted to later members.`)].slice(-40);
     saveDirectory(dir);
+    shareCircle(secrets, circle);
     for (const peer of chosen) {
       if (!isLabAddress(peer.address) && peer.xSecret === "") {
         askInvite({
@@ -1184,6 +1297,12 @@ export const useFlyingTomato = create<State>((set, get) => ({
     const dir = loadDirectory();
     dir.letters = nextLetters;
     saveDirectory(dir);
+    // Each member's own phone gets the sealed letter, straight over I2P first; a container only if their phone is off.
+    const body2 = JSON.stringify({ ft: "circle-letter-v1", letter });
+    for (const member of epoch.members) {
+      if (member === letter.from || isLabAddress(member)) continue;
+      void publishDrop(secrets.edSecret, member, body2).catch(() => undefined);
+    }
     set({
       letters: nextLetters,
       threads: buildThreads(secrets, peers, nextLetters, circles),
@@ -1220,6 +1339,8 @@ export const useFlyingTomato = create<State>((set, get) => ({
     dir.circles = nextCircles;
     dir.audit = [...dir.audit, audit("circle-rotated", `${address} was removed. Epoch ${n} is not wrapped to them.`)].slice(-40);
     saveDirectory(dir);
+    const rotated = nextCircles.find((item) => item.id === circleId);
+    if (rotated) shareCircle(secrets, rotated);
     set({
       circles: nextCircles,
       audit: dir.audit,
@@ -1332,6 +1453,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     if (secrets) {
       announceSecrets(secrets);
       const me = `${secrets.handle}@flyingtomato`;
+      resendReady(secrets, me);
       void pullNotes(me).then((notes) => {
         const rank: Record<string, number> = { hello: 0, "hello-yes": 1, keys: 2, ready: 3, "no-chat": 4, "no-keys": 4, receipt: 5 };
         notes.sort((a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9));
@@ -1379,9 +1501,30 @@ export const useFlyingTomato = create<State>((set, get) => ({
             pushNews(`${note.fromName} declined the chat.`);
           } else if (note.type === "no-keys") {
             pushNews(`${note.fromName} declined the key exchange.`);
+          } else if (note.type === "revoke") {
+            // Only the key on file for that contact may withdraw: a note from anyone else changes nothing.
+            const row = entryFor(note.from);
+            if (row && note.signer === row.edPub) {
+              removeEntry(note.from);
+              closeStreamsWith(note.from);
+              const peers = get().peers.map((peer) => (peer.address === note.from ? { ...peer, trusted: false } : peer));
+              writeJson(MESH_KEY, { relays: get().relays, peers });
+              set({ peers, threads: buildThreads(secrets, peers, get().letters, get().circles) });
+              pushNews(`${note.fromName} withdrew their signature. The chat is closed until you both say yes again.`);
+            }
           } else if (note.type === "ready") {
             touchSeen(note.from);
+            const wasMutual = standing(note.from) === "mutual";
             if (note.cert) acceptCertOfMe(note.from, note.cert);
+            // They are still waiting for this phone's signature: send it again, at most every ten minutes.
+            if (note.again && entryFor(note.from)) {
+              const answered = readyLog()[`reply|${note.from}`] ?? 0;
+              if (Date.now() - answered > READY_EVERY_MS) {
+                noteReady(`reply|${note.from}`);
+                void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: note.from, cert: entryFor(note.from)?.issued });
+              }
+            }
+            if (wasMutual) continue;
             const seated = get().peers.find((peer) => peer.address === note.from && peer.trusted);
             if (seated) {
               const { letters, circles } = get();
@@ -1401,9 +1544,10 @@ export const useFlyingTomato = create<State>((set, get) => ({
         get().refresh();
         autoFetch(get().threads);
       });
-      void pullDrops(me).then((bodies) => {
-        for (const body of bodies) {
+      void pullSignedDrops(me).then((rows) => {
+        for (const { body, signer } of rows) {
           try {
+            if (takeCircleDrop(set, get, secrets, body, signer)) continue;
             const parsed = JSON.parse(body) as { id?: string; from?: string; hops?: string[]; envelope?: Announcement };
             if (!parsed.from || !parsed.envelope) continue;
             touchSeen(parsed.from);
@@ -1611,6 +1755,19 @@ export const useFlyingTomato = create<State>((set, get) => ({
     dir.pin = { salt: "screen", hash: "v2", fails: 0 };
     saveDirectory(dir);
     set({ notice: "Screen lock saved. Next time use the 6-digit PIN and the password. The 24 words are not asked again on this phone." });
+  },
+  revokeContact: async (address) => {
+    const secrets = get().secrets;
+    if (!secrets || !entryFor(address)) return;
+    const me = `${secrets.handle}@flyingtomato`;
+    const name = get().peers.find((peer) => peer.address === address)?.name ?? address;
+    // Told first, while their key is still on file to send to; then both certificates go and their streams close.
+    await publishNote(secrets.edSecret, { type: "revoke", from: me, fromName: secrets.displayName, to: address }).catch(() => undefined);
+    removeEntry(address);
+    closeStreamsWith(address);
+    const peers = get().peers.map((peer) => (peer.address === address ? { ...peer, trusted: false } : peer));
+    writeJson(MESH_KEY, { relays: get().relays, peers });
+    set({ peers, threads: buildThreads(secrets, peers, get().letters, get().circles), notice: `Your signature for ${name} is withdrawn. Calls and files with them are closed.` });
   },
   pinLock: () => {
     const secrets = get().secrets;

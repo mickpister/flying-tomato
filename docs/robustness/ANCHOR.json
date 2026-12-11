@@ -65,6 +65,18 @@
     {
       "id": "D11",
       "text": "Other agents own: names (dins names, registration), network (epochs, federation, container relays, replicated key records), rsac (items 106-109), voice (items 71, 88, 89, call screens and capacity), review (versioning, final cross-check). Their finished items are folded into WORKPLAN.json with an owner field."
+    },
+    {
+      "id": "D12",
+      "text": "The keyring view lives on the People screen next to search, because the app has no separate Settings screen. Withdrawing a signature is the revocation; it is told to the contact in a signed note that only the key on file can send."
+    },
+    {
+      "id": "D13",
+      "text": "Owner decisions added to the plan as items 151 (ownership is possession of the 24 words, no handover; rsac), 152 (key server as sealed zero-knowledge records in a DAG ledger under a network ID, first-seen counted by peers, signed withdrawals, online count from anonymous beats; network), 153 (community moderation of swarm shares: 10 distinct signed complaints from established identities in 30 days eject, local block always; names). The plan grows past 150 items; ids stay contiguous."
+    },
+    {
+      "id": "D14",
+      "text": "Circles travel phone to phone: the circle definition (wraps, never the group key) and each sealed letter go to every member's own phone as drops, direct first. Only a signed, trusted contact who is a member and signed the wire item is taken as the sender."
     }
   ],
   "phases": [
