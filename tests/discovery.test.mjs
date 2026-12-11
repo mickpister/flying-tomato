@@ -167,14 +167,14 @@ test("without a container the phone says so instead of reaching for the open int
 });
 
 test("the new network modules never name a clearnet API or an address", async () => {
-  for (const f of ["transport.ts", "rollup.ts", "notes.ts", "seeds.ts", "keep.ts"]) {
+  for (const f of ["transport.ts", "rollup.ts", "notes.ts", "seeds.ts", "keep.ts", "fullnode.ts", "nodeid.mjs"]) {
     const src = fs.readFileSync(lib(f), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
     assert.ok(!/\bfetch\s*\(|WebSocket|XMLHttpRequest|EventSource|sendBeacon|https?:\/\/|wss?:\/\//.test(src), `${f} reaches outside I2P`);
   }
 });
 
 test("the shared files are byte-identical to the container's", { skip }, async () => {
-  for (const [f, theirs] of [["protocol.mjs", "protocol.mjs"], ["contract.mjs", "contract.mjs"], ["swarmcore.mjs", "swarm.mjs"]]) {
+  for (const [f, theirs] of [["protocol.mjs", "protocol.mjs"], ["contract.mjs", "contract.mjs"], ["swarmcore.mjs", "swarm.mjs"], ["nodeid.mjs", "nodeid.mjs"]]) {
     assert.ok(fs.readFileSync(lib(f)).equals(fs.readFileSync(path.join(nodeDir, theirs))), `${f} differs from the container's ${theirs}`);
   }
   assert.ok(fs.readFileSync(path.join(nodeDir, "tests/support/zkroll.ts")).equals(fs.readFileSync(lib("zkroll.ts"))), "zkroll.ts differs from the container's test copy");

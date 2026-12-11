@@ -39,8 +39,9 @@ Pure functions, noble only. A test in each repo proves the two copies match.
   - `have`  `{ since }` -> `{ ids: [{ id, kind }], next }`. Public records only. Private sealed records never.
   - `get`   `{ ids }` -> `{ records: [{ kind, body, seen }] }`.
   - `chain` `{ nodePub }` -> `{ chain }` for any node this container holds a verified chain for.
-  - `peers` `{ token, add?, remove?, standalone? }` (admin) -> join list and status.
-  - `sync`  `{ token }` (admin) -> runs one pull round now.
+  - `peers` `{ token | cap, add?, remove?, standalone? }` -> join list and status. Owner only:
+    `assertAdmin(body, "join", at)`, so the admin token or the owner phone's RSAC capability in scope "join".
+  - `sync`  `{ token | cap }` (same guard) -> runs one pull round now. Also runs every 10 minutes.
 - `POST /v1/seed/list` new modes (no admin token):
   - `claims` `{ cursor? }` -> `{ nodePub, pieces: [{ id, cells: [names] }], total, next }`.
   - `challenge` `{ nonce, cells: [names <= 16] }` -> `{ answers: [hex | null], hello }`.
@@ -65,5 +66,49 @@ Pure functions, noble only. A test in each repo proves the two copies match.
 
 - `nodeReport(dest)`: card + chain + health, verified: age, epoch, child, seeded, standalone/joined, peers.
 - `challengeSeed(dest)`: runs the seeding challenge from the phone.
-- `relayWire(text, peer)`: used by notes.send after direct fails and before mailbox posting.
+- `relayWire(text, peer)`: used by notes.send after direct fails and before mailbox posting (when the card has a
+  direct address), and again when none of the contact's containers answered the phone. Only the phone's OWN
+  containers (seeds with own = true) are asked.
+- `seededNodes(maxAgeMs)`: containers this phone challenged itself and saw pass. Agent "names": use these.
+- `joinStatus(dest, token, change)`, `syncNow(dest, token)`, `canEditJoin(dest, token)`: token, or `capAsk(dest,
+  "join", ...)` from rsac.ts when the phone is the registered owner.
 - Node screen (seed-admin.tsx) shows the result and the operator's join list.
+
+## Names wiring (done, server.mjs)
+
+- `names.useNetwork({ peers, push, bornAt })`: `peers` = joined peers that answered and have not failed this
+  container's seeding challenge; `push` sends `name-import` to that peer over I2P at once; `bornAt` = the signed
+  genesis time of the epoch chain, so names' "age" and the chain agree.
+- Pull: after each peer sync (and its seeding challenge) the federation calls `afterPeer`, which pulls that peer's
+  `name-export` pages and runs `names.importRecord` on each. Name records keep names' own `{ kind, body, seen }`
+  format and stamp line; they do not go through the sha256 record store.
+- Test: container `tests/federation.test.mjs` "names travel between joined containers that passed the seeding check".
+
+## Decisions taken here
+
+- Epoch length 7 days (`EPOCH_MS`). The chain only requires epochs in time order, not 7 days apart, so a container
+  that lost its epoch key starts the next epoch at once. Age comes from the genesis, never from the epoch count.
+- The genesis is self-asserted: a container could claim an older first start. What limits that: peers record when they
+  first saw it, and a record's first-seen stamp may not predate the stamping node's genesis. Owner decision below.
+- Node child hash: SHA-512("allium/node/v1" || 0 || nodePub), a different domain from the user child hash.
+- NODE clove (type 5) is the first clove of a bulb; BIND clove (type 6) binds a JSON request body. PCH header,
+  PCH_NET, the 512-byte cell and the 26 ROUTES are unchanged.
+- Propagation is pull only: a container pulls from the peers its operator listed. A container that says hello
+  without being listed is shown as "asking to join"; the operator accepts it by adding its destination.
+- Conflicts: same owner, newer signed ts replaces; different owners, earliest first-seen stamp wins (stamp signed by
+  the long-term key of the node that first accepted the record), tie by smaller id. A listed record that carries a
+  valid supersede signature from the current holder replaces it.
+- Records copied in are findable on the importing container, but show offline until that phone beats there.
+- The relay only works for phones the container serves (it holds their discovery record or key card), and only for
+  signed wire items; it is not an open relay.
+- federation state is made on first use, not at import, so `node server.mjs import` still sees an empty data dir.
+
+## Open, for the owner
+
+- A phone that switches from listed to private, or drops its listing, is withdrawn on its own container only. Joined
+  containers keep the listed copy until it is replaced or forgotten (30 days without a beat on that container). A
+  signed "withdraw" record that propagates would close this.
+- Keyring certificates (who vouched for whom) are not published to the network: they reveal who talks to whom.
+  `verifyRecord` could add a "cert" kind if the owner wants that trade.
+- Backdated genesis (above). A stricter rule would count a node's age from the first time a joined peer saw it.
+- The production SAM dialer (`samHttp`, `samLine` in server.mjs) has no live I2P test here; tests use the dialer seam.
