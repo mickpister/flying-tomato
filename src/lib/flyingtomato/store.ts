@@ -42,7 +42,8 @@ import { i2pInfo, i2pKeysFrom } from "./i2pkey";
 import { keepRead } from "./keep";
 import { BACKUP_INFO, bindBackupKey, unbindBackupKey } from "./backup";
 import { RSAC_INFO, bindRsacKey, unbindRsacKey } from "./rsac";
-import { KEYRING_INFO, acceptCertOfMe, bindKeyring, entryFor, signContact, unbindKeyring } from "./keyring";
+import { KEYRING_INFO, acceptCertOfMe, awaitingTheirCert, bindKeyring, entryFor, removeEntry, signContact, standing, unbindKeyring } from "./keyring";
+import { closeStreamsWith } from "./stream";
 import { cardFor } from "./rollup";
 import { isFileRef, openFile, type FileRef } from "./files";
 import { deriveRecord, importRecord, openWalletDat, sealWalletDat, sendNative, type PaymentProof, type WalletHistory } from "./wallets";
@@ -151,6 +152,8 @@ type State = {
   shareFile: (threadId: string, file: { name: string; mime: string; bytes: Uint8Array }, caption: string) => Promise<void>;
   setPin: (pin: string, password: string) => Promise<void>;
   pinLock: () => void;
+  /** Withdraws this phone's signature from a contact: tells them, drops both certificates, closes their streams. */
+  revokeContact: (address: string) => Promise<void>;
   unlockPin: (pin: string, password: string) => Promise<void>;
   unlockBio: (keyHex?: string) => void;
   confirmVault: (phrase: string, keyring: string, pin: string) => Promise<void>;
@@ -364,6 +367,35 @@ function publicCard(secrets: SessionSecrets): Announcement {
     at: Date.now(),
     listed: !isPrivate(),
   };
+}
+
+// A "ready" note can be lost. While a contact's signature of this phone has not arrived, this phone sends its own
+// again every ten minutes, a dozen times at most, marked "again" so the other side answers with theirs.
+const READY_KEY = "flyingtomato.ready.resend.v1";
+const READY_EVERY_MS = 10 * 60 * 1000;
+const READY_TRIES = 12;
+
+function readyLog(): Record<string, number> {
+  return readJson<Record<string, number>>(READY_KEY) ?? {};
+}
+
+function noteReady(key: string, at = Date.now()) {
+  const log = readyLog();
+  log[key] = at;
+  if (!key.startsWith("reply|")) log[`n|${key}`] = (log[`n|${key}`] ?? 0) + 1;
+  const keys = Object.keys(log);
+  for (const k of keys.slice(0, Math.max(0, keys.length - 400))) delete log[k];
+  writeJson(READY_KEY, log);
+}
+
+function resendReady(secrets: SessionSecrets, me: string, now = Date.now()) {
+  const log = readyLog();
+  for (const row of awaitingTheirCert()) {
+    if (now - row.at < READY_EVERY_MS) continue;
+    if (now - (log[row.address] ?? 0) < READY_EVERY_MS || (log[`n|${row.address}`] ?? 0) >= READY_TRIES) continue;
+    noteReady(row.address, now);
+    void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: row.address, cert: row.issued, again: true });
+  }
 }
 
 function onceNote(id: string, send: () => void) {
@@ -1332,6 +1364,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     if (secrets) {
       announceSecrets(secrets);
       const me = `${secrets.handle}@flyingtomato`;
+      resendReady(secrets, me);
       void pullNotes(me).then((notes) => {
         const rank: Record<string, number> = { hello: 0, "hello-yes": 1, keys: 2, ready: 3, "no-chat": 4, "no-keys": 4, receipt: 5 };
         notes.sort((a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9));
@@ -1379,9 +1412,30 @@ export const useFlyingTomato = create<State>((set, get) => ({
             pushNews(`${note.fromName} declined the chat.`);
           } else if (note.type === "no-keys") {
             pushNews(`${note.fromName} declined the key exchange.`);
+          } else if (note.type === "revoke") {
+            // Only the key on file for that contact may withdraw: a note from anyone else changes nothing.
+            const row = entryFor(note.from);
+            if (row && note.signer === row.edPub) {
+              removeEntry(note.from);
+              closeStreamsWith(note.from);
+              const peers = get().peers.map((peer) => (peer.address === note.from ? { ...peer, trusted: false } : peer));
+              writeJson(MESH_KEY, { relays: get().relays, peers });
+              set({ peers, threads: buildThreads(secrets, peers, get().letters, get().circles) });
+              pushNews(`${note.fromName} withdrew their signature. The chat is closed until you both say yes again.`);
+            }
           } else if (note.type === "ready") {
             touchSeen(note.from);
+            const wasMutual = standing(note.from) === "mutual";
             if (note.cert) acceptCertOfMe(note.from, note.cert);
+            // They are still waiting for this phone's signature: send it again, at most every ten minutes.
+            if (note.again && entryFor(note.from)) {
+              const answered = readyLog()[`reply|${note.from}`] ?? 0;
+              if (Date.now() - answered > READY_EVERY_MS) {
+                noteReady(`reply|${note.from}`);
+                void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: note.from, cert: entryFor(note.from)?.issued });
+              }
+            }
+            if (wasMutual) continue;
             const seated = get().peers.find((peer) => peer.address === note.from && peer.trusted);
             if (seated) {
               const { letters, circles } = get();
@@ -1611,6 +1665,19 @@ export const useFlyingTomato = create<State>((set, get) => ({
     dir.pin = { salt: "screen", hash: "v2", fails: 0 };
     saveDirectory(dir);
     set({ notice: "Screen lock saved. Next time use the 6-digit PIN and the password. The 24 words are not asked again on this phone." });
+  },
+  revokeContact: async (address) => {
+    const secrets = get().secrets;
+    if (!secrets || !entryFor(address)) return;
+    const me = `${secrets.handle}@flyingtomato`;
+    const name = get().peers.find((peer) => peer.address === address)?.name ?? address;
+    // Told first, while their key is still on file to send to; then both certificates go and their streams close.
+    await publishNote(secrets.edSecret, { type: "revoke", from: me, fromName: secrets.displayName, to: address }).catch(() => undefined);
+    removeEntry(address);
+    closeStreamsWith(address);
+    const peers = get().peers.map((peer) => (peer.address === address ? { ...peer, trusted: false } : peer));
+    writeJson(MESH_KEY, { relays: get().relays, peers });
+    set({ peers, threads: buildThreads(secrets, peers, get().letters, get().circles), notice: `Your signature for ${name} is withdrawn. Calls and files with them are closed.` });
   },
   pinLock: () => {
     const secrets = get().secrets;

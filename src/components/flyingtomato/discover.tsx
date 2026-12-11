@@ -1,3 +1,4 @@
+import { KeyringView } from "./keyring-view";
 import { NamesPanel } from "./names-view";
 import { PeopleSearch } from "./people";
 import { Card } from "./ui";
@@ -12,6 +13,7 @@ export function Discover() {
         </p>
       </Card>
       <PeopleSearch />
+      <KeyringView />
       <NamesPanel />
     </div>
   );

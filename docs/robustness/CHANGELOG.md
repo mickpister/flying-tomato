@@ -116,3 +116,13 @@ Verified: phone 51 pass; container 23 pass; JUnit 11 pass; API-26 compile shows 
 | People screen | "Contacts help" switch with plain wording for both states. |
 | `seeds.ts` | `BOOTSTRAP_SEEDS` still empty: the owner supplies community destinations; a test checks each one parses. |
 | Tests | `tests/gossip.test.mjs` (4): contact of a contact by number and by name with no container, private never passed on, non-contact refused, switch off answers nothing, a bent record refused. |
+
+## Keyring care and the block list (items 53, 55, 56, 60)
+
+| Area | Change |
+|---|---|
+| `store.ts` | Lost "ready" notes are sent again every ten minutes (12 times at most) and answered once; a repeat shows no second notice. `revokeContact` tells the contact, drops both certificates and closes their streams. A "revoke" is acted on only when its wire signer is the key on file. |
+| `keyring.ts`, `stream.ts` | `removeEntry`, `awaitingTheirCert`, `closeStreamsWith`. |
+| `directory.ts`, `direct.ts` | `isBlocked` on every inbound path: hello (not shown), card swap, wire items, notes, drops, room lines, streams (calls and files) and lookups. Notes carry their wire signer locally. |
+| `keyring-view.tsx` (new), People screen | Signed contacts with both signatures and "Withdraw signature" with a confirm step. |
+| Tests | `tests/keyring.test.mjs` (4). |

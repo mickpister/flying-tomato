@@ -153,6 +153,17 @@ export async function openStream(dest: string, hello: Hello, peer: string, timeo
   return claim(new Stream(m[1] as string, peer, hello.purpose));
 }
 
+/** Closes every open stream with this contact (a revoked or blocked contact keeps no call or transfer open). */
+export function closeStreamsWith(peer: string): number {
+  let n = 0;
+  for (const stream of [...live.values()]) {
+    if (stream.peer !== peer) continue;
+    stream.close();
+    n += 1;
+  }
+  return n;
+}
+
 export function openStreams(): number {
   return live.size;
 }

@@ -65,6 +65,10 @@
     {
       "id": "D11",
       "text": "Other agents own: names (dins names, registration), network (epochs, federation, container relays, replicated key records), rsac (items 106-109), voice (items 71, 88, 89, call screens and capacity), review (versioning, final cross-check). Their finished items are folded into WORKPLAN.json with an owner field."
+    },
+    {
+      "id": "D12",
+      "text": "The keyring view lives on the People screen next to search, because the app has no separate Settings screen. Withdrawing a signature is the revocation; it is told to the contact in a signed note that only the key on file can send."
     }
   ],
   "phases": [

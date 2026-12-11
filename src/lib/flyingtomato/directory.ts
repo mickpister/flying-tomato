@@ -7,7 +7,7 @@ import { assertClear, phraseMaterial } from "./vault";
 import { openBulb } from "./pch";
 import { offerOf, type Contributor } from "./storm";
 import { orderBound, type BookOrder } from "./book";
-import type { Announcement } from "./presence";
+import { readBlocked, type Announcement } from "./presence";
 import { sealHybrid, openHybrid } from "./crypto";
 import { pushNews } from "./delivery";
 import { DISCOVERY } from "./contract.mjs";
@@ -55,7 +55,7 @@ export type PresenceHit = {
 };
 
 export type NetNote = {
-  type: "hello" | "hello-yes" | "keys" | "no-chat" | "no-keys" | "ready" | "receipt";
+  type: "hello" | "hello-yes" | "keys" | "no-chat" | "no-keys" | "ready" | "receipt" | "revoke";
   from: string;
   fromName: string;
   to: string;
@@ -65,6 +65,10 @@ export type NetNote = {
   peer?: Card;
   /** On "ready": the sender's signature over the receiver's keys (keyring.ts). */
   cert?: unknown;
+  /** On "ready": true when it is sent again because the other side's certificate never arrived. */
+  again?: boolean;
+  /** Set on arrival, never sent: the key that signed the wire item this note came in. */
+  signer?: string;
 };
 
 function nostrSecret(edSecretHex: string): Uint8Array {
@@ -739,9 +743,32 @@ function wake(): void {
 }
 
 // Answers other phones from the moment the page loads, signed in or not.
+// ------------------------------------------------------------- block list
+
+/** Keys of everyone on the block list, from their card, the keyring or the phone book. */
+function blockedKeys(): Set<string> {
+  const out = new Set<string>();
+  for (const address of readBlocked()) {
+    const key = cardFor(address)?.edPub ?? entryFor(address)?.edPub ?? readBook().find((row) => row.address === address)?.edPub;
+    if (key) out.add(key);
+  }
+  return out;
+}
+
+/** True for a blocked @address or a blocked person's signing key. Every inbound path asks this first. */
+export function isBlocked(who: string): boolean {
+  if (!who) return false;
+  if (who.includes("@")) return readBlocked().includes(who);
+  return blockedKeys().has(who);
+}
+
+const fromOf = (raw: unknown): string => (raw && typeof raw === "object" && typeof (raw as { from?: unknown }).from === "string" ? (raw as { from: string }).from : "");
+
 installInbound({
   present: () => bound !== null,
+  hello: (handle) => !isBlocked(`${handle}@flyingtomato`),
   wire: (raw) => {
+    if (isBlocked(fromOf(raw))) return false;
     const me = bound?.self.edPub ?? keepRead<string>(ME_KEY, "", (v): v is string => typeof v === "string");
     const kept = acceptDirect(raw, me);
     if (kept) {
@@ -756,7 +783,7 @@ installInbound({
     if (!hello) return false;
     // Only someone both phones signed for may hold a stream open to this phone.
     const contact = keyringEntries().find((row) => row.edPub === hello.from);
-    if (!contact) return false;
+    if (!contact || isBlocked(contact.address) || isBlocked(contact.edPub)) return false;
     if (hello.purpose === "call") {
       attachCall(adoptStream(id, contact.address, "call"));
       wake();
@@ -768,11 +795,12 @@ installInbound({
     }
     return false;
   },
-  ask: (raw) => answerAsk(raw, bound ? liveSelf(bound.self) : null),
+  ask: (raw) => (isBlocked(fromOf(raw)) ? null : answerAsk(raw, bound ? liveSelf(bound.self) : null)),
   card: (raw) => {
     if (!bound) return null;
     const card = openSignedCard(raw);
     if (!card || card.edPub === bound.self.edPub) return null;
+    if (isBlocked(`${card.handle}@flyingtomato`) || isBlocked(card.edPub)) return null;
     if (!consistent(`${card.handle}@flyingtomato`, card)) return null; // a contact's key never changes by a swap
     if (!rememberCard(card, { pin: true })) return null;
     tell(`@${card.handle} swapped keys with you directly.`);
@@ -1264,6 +1292,8 @@ async function receiveNotes(address: string): Promise<NetNote[]> {
       if (phraseMaterial(item.body)) continue;
       const note = JSON.parse(item.body) as NetNote;
       if (note?.to !== address || !note.from || !note.type) continue;
+      if (isBlocked(note.from) || isBlocked(item.from)) continue;
+      note.signer = item.from;
       const peer = note.peer;
       if (peer) {
         // The card must be the sender's own: same key as the signed wire item, and its roll must check.
@@ -1306,6 +1336,7 @@ async function receiveDrops(address: string): Promise<string[]> {
   const keep: Item[] = [];
   for (const item of queues.drops.splice(0)) {
     if (phraseMaterial(item.body)) continue;
+    if (isBlocked(item.from)) continue;
     if (roomOf(item.body)) keep.push(item);
     else mine.push(item.body);
   }
@@ -1320,6 +1351,7 @@ export async function pullRoomDrops(address: string, room: string): Promise<stri
   const mine: string[] = [];
   const keep: Item[] = [];
   for (const item of queues.drops.splice(0)) {
+    if (isBlocked(item.from)) continue;
     if (roomOf(item.body) === room) mine.push(item.body);
     else keep.push(item);
   }
