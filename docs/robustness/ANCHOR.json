@@ -2,6 +2,7 @@
   "anchorVersion": 1,
   "purpose": "Context anchor for the robustness overhaul. Read this first when resuming. Mirrored byte-for-byte in both repositories.",
   "branch": "claude/vibrant-keller-7cwx0h",
+  "release": "0.1.0",
   "repos": {
     "phone": "mickpister/flying-tomato",
     "node": "mickpister/flying-tomato-node"
