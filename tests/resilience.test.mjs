@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { CONTAINER, closeAll, container, data, haveNode, on, phone } from "./support/phones.mjs";
+import { CONTAINER, closeAll, container, data, haveNode, on, phone, phones } from "./support/phones.mjs";
 
 test.after(closeAll);
 const skip = haveNode ? false : "the sibling flying-tomato-node checkout is not present";
@@ -171,4 +171,129 @@ test("a storm bulb names its sender's child hash; one that does not match the se
   // an old bulb with no sender
   assert.throws(() => signed.openSignedBulb(pch.sealBulb(cloves), card), /does not name its sender/);
   assert.throws(() => signed.openSignedBulb(bulb, card, Date.now() + 3_600_000), /too old/);
+});
+
+// ------------------------------------------------ restore on a fresh install
+
+async function signInFromPhrase(p, pair, handle) {
+  on(p);
+  const store = await p.load("store.ts");
+  const crypto = await p.load("crypto.ts");
+  const mesh = await p.load("mesh.ts");
+  const endpoint = crypto.identityFromPhrase(pair.phrase, pair.keyring);
+  const secrets = { mnemonic: pair.phrase, keyring: pair.keyring, handle, displayName: handle.toUpperCase(), vaultSalt: "s", ...endpoint, tunnelSalt: "", tunnelNonce: "", tunnelCt: "", rsaSpki: btoa("spki-" + handle) };
+  p.seeds.addSeed(CONTAINER, "mine");
+  store.useFlyingTomato.setState({ secrets, phase: "ready", relays: mesh.createMesh().relays });
+  store.useFlyingTomato.getState().pulse();
+  const dir = p.dir;
+  for (let i = 0; i < 200 && !(dir.listingStatus().reachable > 0); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(dir.listingStatus().reachable > 0, `published: ${dir.listingStatus().error ?? ""}`);
+  return { store, secrets };
+}
+
+test("restoring the 24 words on a fresh install brings back the same number, tokens, address and, from the own container, the contacts", { skip }, async () => {
+  const phrase = await A.load("phrase.ts");
+  const seed = await A.load("seed.ts");
+  const pair = phrase.createMnemonic();
+  const token = container.adminToken();
+
+  const first = await phone("rhea");
+  const one = await signInFromPhrase(first, pair, "rhea");
+  const before = JSON.parse(fs.readFileSync(path.join(data, "disc", `${one.secrets.edPub}.json`), "utf8"));
+  const anchorBefore = first.anchor;
+  assert.ok(anchorBefore && anchorBefore.length > 600, "the phrase-derived address went to the router");
+  assert.ok(first.keyring.signContact("zelda@flyingtomato", friend));
+  await first.backup.backupKeyring(CONTAINER, token);
+  first.off = true;
+
+  // a new phone: its own storage and its own copy of the app, nothing carried over but the words
+  const second = await phone("rhea-new");
+  assert.equal(second.store.size, 0);
+  const two = await signInFromPhrase(second, pair, "rhea");
+  assert.equal(two.secrets.edPub, one.secrets.edPub, "the same signing key");
+  assert.equal(seed.phoneFromMnemonic(pair.phrase, pair.keyring), seed.phoneFromMnemonic(two.secrets.mnemonic, two.secrets.keyring));
+  assert.equal(second.anchor, anchorBefore, "the same I2P address is handed to the router");
+  const after = JSON.parse(fs.readFileSync(path.join(data, "disc", `${two.secrets.edPub}.json`), "utf8"));
+  assert.equal(after.th, before.th, "the same handle token");
+  assert.equal(after.tp, before.tp, "the same number token");
+  assert.equal(after.card.child, before.card.child);
+
+  // contacts are not in the words: they come back from the person's own container, opened with the words
+  on(second);
+  assert.equal(second.keyring.standing("zelda@flyingtomato"), "none");
+  assert.equal(await second.backup.restoreKeyringFrom(CONTAINER, token), 1);
+  assert.equal(second.keyring.standing("zelda@flyingtomato"), "signed-by-me");
+});
+
+// ------------------------------------------------------------ screen lock
+
+test("the PIN lock closes the keyring and presence; PIN and fingerprint unlock both bring them back; wrong tries wait", { skip }, async () => {
+  const phrase = await A.load("phrase.ts");
+  const L = await phone("lena");
+  const { store } = await signInFromPhrase(L, phrase.createMnemonic(), "lena");
+  const s = () => store.useFlyingTomato.getState();
+  const anchor = L.anchor;
+  await s().setPin("123456", "screen-pass");
+  assert.equal(JSON.parse(L.store.get("flyingtomato.pin.box.v2")).v, 3, "a new box is stretched with Argon2id");
+  assert.ok(L.lockKey, "the fingerprint unlock got its key");
+  assert.equal(L.present, true);
+  assert.equal(L.keyring.keyringOpen(), true);
+
+  s().pinLock();
+  assert.equal(s().phase, "pin");
+  assert.equal(L.present, false, "a PIN-locked phone answers pings as away");
+  assert.equal(L.keyring.keyringOpen(), false, "the keyring is closed");
+  assert.equal(L.backup.backupReady(), false);
+
+  // wrong tries: five are free, then the screen asks to wait
+  for (let i = 1; i <= 4; i++) await assert.rejects(s().unlockPin("000000", "screen-pass"), /^Error: Wrong PIN or password\.$/);
+  await assert.rejects(s().unlockPin("000000", "screen-pass"), /Try again in 30 seconds/);
+  await assert.rejects(s().unlockPin("123456", "screen-pass"), /Too many wrong tries/);
+  const dir = JSON.parse(L.store.get("flyingtomato.dir.v1"));
+  assert.equal(dir.pin.fails, 5);
+  dir.pin.until = Date.now() - 1;
+  L.store.set("flyingtomato.dir.v1", JSON.stringify(dir));
+
+  L.anchor = null;
+  await s().unlockPin("123456", "screen-pass");
+  assert.equal(s().phase, "ready");
+  assert.equal(L.present, true);
+  assert.equal(L.keyring.keyringOpen(), true);
+  assert.equal(L.anchor, anchor, "the phrase-anchored address is handed to the router again");
+  assert.equal(JSON.parse(L.store.get("flyingtomato.dir.v1")).pin.fails, 0);
+
+  // fingerprint unlock opens the same session
+  s().pinLock();
+  assert.equal(L.present, false);
+  L.anchor = null;
+  s().unlockBio(L.lockKey);
+  assert.equal(s().phase, "ready");
+  assert.equal(L.present, true);
+  assert.equal(L.keyring.keyringOpen(), true);
+  assert.equal(L.backup.backupReady(), true);
+  assert.equal(L.anchor, anchor);
+});
+
+test("an older unstretched PIN box still opens once and is sealed again with Argon2id", { skip }, async () => {
+  const L = phones.find((p) => p.name === "lena");
+  on(L);
+  const { sha512 } = await import("@noble/hashes/sha2.js");
+  const { bytesToHex, concatBytes, randomBytes, utf8ToBytes } = await import("@noble/hashes/utils.js");
+  const store = await L.load("store.ts");
+  const s = () => store.useFlyingTomato.getState();
+  const secrets = s().secrets;
+  s().pinLock();
+  const salt = randomBytes(32);
+  const pub = randomBytes(33);
+  const key = sha512(concatBytes(utf8ToBytes("flying-tomato-lock-v2"), salt, utf8ToBytes("654321"), utf8ToBytes("older-pass"), pub)).slice(0, 32);
+  const sealed = L.crypto.sealAes(key, utf8ToBytes(JSON.stringify(secrets)));
+  L.store.set("flyingtomato.pin.box.v2", JSON.stringify({ v: 2, salt: bytesToHex(salt), pub: bytesToHex(pub), nonce: sealed.nonce, ct: sealed.ct }));
+  L.lockKey = null;
+  await s().unlockPin("654321", "older-pass");
+  assert.equal(s().phase, "ready");
+  assert.equal(JSON.parse(L.store.get("flyingtomato.pin.box.v2")).v, 3);
+  assert.ok(L.lockKey && L.lockKey !== bytesToHex(key), "the fingerprint unlock was handed the new key");
+  s().pinLock();
+  await s().unlockPin("654321", "older-pass");
+  assert.equal(s().phase, "ready");
 });

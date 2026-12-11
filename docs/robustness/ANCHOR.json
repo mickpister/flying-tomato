@@ -2,6 +2,7 @@
   "anchorVersion": 1,
   "purpose": "Context anchor for the robustness overhaul. Read this first when resuming. Mirrored byte-for-byte in both repositories.",
   "branch": "claude/vibrant-keller-7cwx0h",
+  "release": "0.1.0",
   "repos": {
     "phone": "mickpister/flying-tomato",
     "node": "mickpister/flying-tomato-node"
@@ -52,6 +53,18 @@
     {
       "id": "D8",
       "text": "One leak vector file (tests/leak-vectors.json) covers three filters: the container's LEAK regex (address column, regex unchanged), and the phone's phrase and wallet gate, now one rule in vault.ts and LeakRule.java (SeedGate delegates). SeedGate became slightly stricter: one- and two-letter tokens between dictionary words no longer reset the run, as in vault.ts."
+    },
+    {
+      "id": "D9",
+      "text": "The PIN box moves to Argon2id (version 3). Version 2 boxes still open and are re-sealed at the next PIN unlock, and the fingerprint key is replaced then. A phone unlocked only by fingerprint keeps the version 2 box until its next PIN unlock."
+    },
+    {
+      "id": "D10",
+      "text": "Discovery's scrypt tokens and proof run in a module worker when one exists, inline after a yield otherwise. The record built either way checks the same."
+    },
+    {
+      "id": "D11",
+      "text": "Other agents own: names (dins names, registration), network (epochs, federation, container relays, replicated key records), rsac (items 106-109), voice (items 71, 88, 89, call screens and capacity), review (versioning, final cross-check). Their finished items are folded into WORKPLAN.json with an owner field."
     }
   ],
   "phases": [

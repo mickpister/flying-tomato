@@ -6,13 +6,9 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.provider.Settings;
 import android.telephony.TelephonyManager;
-import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
-import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.spec.ECGenParameterSpec;
-import java.util.Locale;
-import org.json.JSONObject;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import java.security.KeyPairGenerator;
@@ -60,26 +56,7 @@ public final class DeviceAnchor {
         }
         String androidId = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ANDROID_ID);
         if (androidId == null) androidId = "";
-        String material =
-                "firmware:"
-                        + Build.FINGERPRINT
-                        + "\nandroid:"
-                        + androidId
-                        + "\nimei:"
-                        + imeiState
-                        + ":"
-                        + imei
-                        + "\nkey:"
-                        + publicKey;
-        JSONObject json = new JSONObject();
-        try {
-            json.put("hash", sha512(material));
-            json.put("imei", imeiState);
-            json.put("keystore", keystore);
-        } catch (Exception ignored) {
-            // the caller treats a bad object as no anchor
-        }
-        return json.toString();
+        return AnchorMaterial.json(AnchorMaterial.material(Build.FINGERPRINT, androidId, imeiState, imei, publicKey), imeiState, keystore);
     }
 
     /** The hardware public key is stable. A fresh signature is not, so it is not part of the hash. */
@@ -101,16 +78,6 @@ public final class DeviceAnchor {
         if (cert == null) throw new IllegalStateException("anchor key has no certificate");
         PublicKey key = cert.getPublicKey();
         if (key == null) throw new IllegalStateException("anchor key is missing");
-        return hex(key.getEncoded());
-    }
-
-    private static String hex(byte[] raw) {
-        StringBuilder out = new StringBuilder(raw.length * 2);
-        for (byte item : raw) out.append(String.format(Locale.US, "%02x", item));
-        return out.toString();
-    }
-
-    private static String sha512(String material) throws Exception {
-        return hex(MessageDigest.getInstance("SHA-512").digest(material.getBytes(StandardCharsets.UTF_8)));
+        return AnchorMaterial.hex(key.getEncoded());
     }
 }
