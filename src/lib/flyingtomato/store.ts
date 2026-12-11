@@ -29,7 +29,7 @@ import {
   hexToBytes,
   wrapRoot,
 } from "./crypto";
-import { bindIdentity, lastNoteRoute, commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullDrops, pullNotes, syncListing, unbindIdentity, type PresenceHit } from "./directory";
+import { bindIdentity, fetchFileFrom, lastNoteRoute, shareFileTo, commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullDrops, pullNotes, syncListing, unbindIdentity, type PresenceHit } from "./directory";
 import { hasReceipt, markReceipt, opener, pushNews, setOpener, takeNews, touchSeen } from "./delivery";
 import { createDirectoryContent, createMesh, isLabAddress } from "./mesh";
 import { announce, answerInvite as markInvite, askInvite, isPrivate, postDrop, readAnnouncements, readInvites, restoreDrops, silence, takeDrops, type Announcement, type Invite } from "./presence";
@@ -41,6 +41,7 @@ import { i2pInfo, i2pKeysFrom } from "./i2pkey";
 import { keepRead } from "./keep";
 import { KEYRING_INFO, acceptCertOfMe, bindKeyring, entryFor, signContact, unbindKeyring } from "./keyring";
 import { cardFor } from "./rollup";
+import { isFileRef, openFile, type FileRef } from "./files";
 import { deriveRecord, importRecord, openWalletDat, sealWalletDat, sendNative, type PaymentProof, type WalletHistory } from "./wallets";
 import { rebindThisPhone, assertExportOnPhone, assertLocalVault } from "./vault";
 import { hasPinBox, openPinBox, openPinKey, savePinBox, type PinVerifier } from "./pin";
@@ -143,6 +144,8 @@ type State = {
   focus: (address: string) => void;
   answer: (id: string, answer: "yes" | "no") => void;
   sendFile: (threadId: string, file: { name: string; mime: string; data: string }, caption: string) => Promise<void>;
+  /** Any size: sealed here, fetched by the contact's phone over a stream. Groups still use sendFile. */
+  shareFile: (threadId: string, file: { name: string; mime: string; bytes: Uint8Array }, caption: string) => Promise<void>;
   setPin: (pin: string, password: string) => Promise<void>;
   pinLock: () => void;
   unlockPin: (pin: string, password: string) => Promise<void>;
@@ -308,6 +311,7 @@ function buildThreads(
       hops: letter.hops,
       epoch: letter.groupEpoch,
       file: shown.file,
+      fileRef: shown.fileRef,
     };
     thread.messages.push(message);
   }
@@ -447,6 +451,11 @@ function announceSecrets(secrets: SessionSecrets) {
       bindKeyring(ringKey, { edSecret: secrets.edSecret, edPub: secrets.edPub, xPub: secrets.xPub, kemPub: secrets.kemPub, handle: secrets.handle });
     } finally {
       ringKey.fill(0);
+    }
+    // Contacts accepted before the keyring existed are signed into it once, so calls and files reach them too.
+    for (const peer of loadMesh().peers) {
+      if (!peer.trusted || isLabAddress(peer.address) || !peer.edPub || !peer.xPub || !peer.kemPub || entryFor(peer.address)) continue;
+      signContact(peer.address, { edPub: peer.edPub, xPub: peer.xPub, kemPub: peer.kemPub, handle: peer.address.replace(/@flyingtomato$/, "") });
     }
   }
   void syncListing(!isPrivate());
@@ -622,7 +631,37 @@ function absorbMailbox(secrets: SessionSecrets, peers: Peer[], letters: StoredLe
   return { peers: nextPeers, letters: nextLetters };
 }
 
-function present(body: string): { body: string; file?: ChatMessage["file"] } {
+/**
+ * A contact's file starts coming as soon as its letter is read, with no tap: an accepted contact is accepted for
+ * files too. A failed fetch is tried again a minute later while the app is open.
+ */
+const fetchTried = new Map<string, number>();
+function autoFetch(threads: { id: string; messages: ChatMessage[] }[]): void {
+  for (const thread of threads) {
+    for (const message of thread.messages) {
+      const ref = message.fileRef;
+      if (!ref || message.outgoing) continue;
+      if (Date.now() - (fetchTried.get(ref.id) ?? 0) < 60_000) continue;
+      fetchTried.set(ref.id, Date.now());
+      void openFile(ref).then((have) => {
+        if (!have) void fetchFileFrom(thread.id, ref).catch(() => undefined);
+      });
+    }
+  }
+}
+
+function present(body: string): { body: string; file?: ChatMessage["file"]; fileRef?: FileRef } {
+  const refMark = "flyingtomato-fileref\n";
+  const refAt = body.indexOf(refMark);
+  if (refAt >= 0) {
+    try {
+      const ref = JSON.parse(body.slice(refAt + refMark.length)) as unknown;
+      if (isFileRef(ref)) return { body: body.slice(0, refAt).trim() || ref.name, fileRef: ref };
+    } catch {
+      // fall through to plain text
+    }
+    return { body };
+  }
   const marker = "flyingtomato-file\n";
   const at = body.indexOf(marker);
   if (at < 0) return { body };
@@ -1356,6 +1395,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
           }
         }
         get().refresh();
+        autoFetch(get().threads);
       });
       void pullDrops(me).then((bodies) => {
         for (const body of bodies) {
@@ -1546,6 +1586,16 @@ export const useFlyingTomato = create<State>((set, get) => ({
       return;
     }
     await get().sendDirect(threadId, payload);
+  },
+  shareFile: async (threadId, file, caption) => {
+    if (get().circles.some((circle) => circle.id === threadId)) {
+      let bin = "";
+      for (let i = 0; i < file.bytes.length; i += 0x8000) bin += String.fromCharCode(...file.bytes.subarray(i, i + 0x8000));
+      await get().sendFile(threadId, { name: file.name, mime: file.mime, data: btoa(bin) }, caption);
+      return;
+    }
+    const ref = await shareFileTo(threadId, file.bytes, file.name, file.mime);
+    await get().sendDirect(threadId, `${caption.trim() ? `${caption.trim()}\n` : ""}flyingtomato-fileref\n${JSON.stringify(ref)}`);
   },
   setPin: async (pin, password) => {
     const secrets = get().secrets;

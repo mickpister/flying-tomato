@@ -165,6 +165,8 @@ export type ChatMessage = {
   hops: string[];
   epoch?: number;
   file?: ChatFile;
+  /** A file sent by reference: the bytes travel phone to phone and live in the file store (files.ts). */
+  fileRef?: import("./files").FileRef;
   system?: boolean;
 };
 

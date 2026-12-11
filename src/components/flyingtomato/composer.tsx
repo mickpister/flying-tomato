@@ -20,11 +20,9 @@ export function Composer({
     const file = input.files?.[0];
     input.value = "";
     if (!file) return;
-    if (file.size > 1_000_000) {
-      setWarn(`${file.name} is ${(file.size / 1_000_000).toFixed(1)} MB. Files up to 1 MB can be sent.`);
-      return;
-    }
-    setWarn(file.size > 30_000 ? "Files over 30 KB go straight to the other phone, so it needs to be on." : "");
+    // No fixed cap: the chat checks this phone's free space, and the file goes phone to phone at the path's speed.
+    setWarn(file.size > 0 ? "" : "That file is empty.");
+    if (file.size === 0) return;
     onFile(file);
     setSheet(false);
   }

@@ -56,6 +56,20 @@ public class WireTest {
     }
 
     @Test
+    public void streamLinesEndCleanlyAndAnOverlongOneEndsTheStream() throws Exception {
+        ByteArrayInputStream in = in("FT1 ack 1\nFT1 ack 2\n");
+        assertEquals("FT1 ack 1", DirectWire.readStreamLine(in, 64));
+        assertEquals("FT1 ack 2", DirectWire.readStreamLine(in, 64));
+        assertNull(DirectWire.readStreamLine(in, 64));
+        try {
+            DirectWire.readStreamLine(in("FT1 " + "x".repeat(100) + "\n"), 64);
+            throw new AssertionError("an overlong line must end the stream");
+        } catch (java.io.IOException expected) {
+            // the stream cannot find the next line boundary safely, so it ends
+        }
+    }
+
+    @Test
     public void onlyAValidReplyLineFromThePageIsPassedOn() {
         assertEquals("FT1 pong", DirectWire.pageReply("\"FT1 pong\"", "FT1 away"));
         assertEquals("FT1 away", DirectWire.pageReply("null", "FT1 away"));

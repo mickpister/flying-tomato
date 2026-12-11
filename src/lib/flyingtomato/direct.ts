@@ -9,6 +9,7 @@
  *   FT1 hello @handle      → FT1 accepted                        the 0.01 invite knock (shows a notice)
  *   FT1 card <signed card> → FT1 card <signed card> | FT1 away   both phones learn each other's keys in one round trip
  *   FT1 wire <wire item>   → FT1 accepted | FT1 refused          a sealed note or mail drop, the same item a mailbox carries
+ *   FT1 stream <hello>     → FT1 stream-ok | FT1 refused         keeps the stream open for a call or a file (stream.ts)
  *
  * Nothing here opens a socket. The bridge does, through the phone's own I2P router.
  */
@@ -22,7 +23,7 @@ type Bridge = {
   i2pAnchor?: (priv: string) => string;
   i2pPresent?: (on: boolean) => void;
 };
-type Scope = { Tomato?: Bridge; __i2pLine?: (line: string) => string; __i2pInbound?: (line: string) => void };
+type Scope = { Tomato?: Bridge; __i2pLine?: (line: string, streamId?: string) => string; __i2pInbound?: (line: string) => void };
 const scope = (): Scope => globalThis as unknown as Scope;
 
 export const LINE_MAX = 65536;
@@ -120,6 +121,8 @@ export type Handlers = {
   wire(raw: unknown): boolean;
   /** Another phone's signed card. Returns this phone's signed card, or null to decline. */
   card(raw: unknown): string | null;
+  /** A stream request with the id the native side gave it. True keeps the stream open. */
+  stream?(raw: unknown, id: string): boolean;
 };
 
 const json = (text: string): unknown => {
@@ -131,7 +134,7 @@ const json = (text: string): unknown => {
 };
 
 /** The reply to one inbound line. Pure: the native side writes whatever this returns. */
-export function answerLine(line: string, h: Handlers): string {
+export function answerLine(line: string, h: Handlers, streamId = ""): string {
   if (typeof line !== "string" || !line.startsWith("FT1 ") || line.length > LINE_MAX) return "FT1 unknown";
   const space = line.indexOf(" ", 4);
   const verb = space < 0 ? line.slice(4) : line.slice(4, space);
@@ -150,6 +153,9 @@ export function answerLine(line: string, h: Handlers): string {
       }
       case "wire":
         return h.wire(json(body)) ? "FT1 accepted" : "FT1 refused";
+      case "stream":
+        if (!h.present()) return "FT1 away";
+        return streamId && h.stream?.(json(body), streamId) ? "FT1 stream-ok" : "FT1 refused";
       default:
         return "FT1 unknown";
     }
@@ -159,5 +165,5 @@ export function answerLine(line: string, h: Handlers): string {
 }
 
 export function installInbound(h: Handlers): void {
-  scope().__i2pLine = (line: string) => answerLine(line, h);
+  scope().__i2pLine = (line: string, streamId?: string) => answerLine(line, h, streamId ?? "");
 }

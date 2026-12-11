@@ -497,6 +497,38 @@ public class MainActivity extends Activity {
                     });
         }
 
+        /**
+         * Opens a stream to another phone for a call or a large file. The answer ("FT1 open <id> ..." or a refusal)
+         * arrives as window.__ftDins(ticket, text); lines from the other phone arrive as window.__i2pStream(id, line).
+         */
+        @JavascriptInterface
+        public void i2pStreamOpen(String ticket, String dest, String first) {
+            final String id = ticket == null ? "" : ticket;
+            if (!id.matches("[A-Za-z0-9_.-]{1,64}")) return;
+            dinsPool.execute(
+                    () -> {
+                        String reply = seeds.leaves(first) ? "FT1 refused" : i2p.streamOpen(dest, first);
+                        runOnUiThread(
+                                () -> {
+                                    if (webView != null) {
+                                        webView.evaluateJavascript(
+                                                "window.__ftDins&&window.__ftDins(" + JSONObject.quote(id) + "," + JSONObject.quote(reply) + ")",
+                                                null);
+                                    }
+                                });
+                    });
+        }
+
+        @JavascriptInterface
+        public boolean i2pStreamWrite(String id, String line) {
+            return i2p.streamWrite(id, line);
+        }
+
+        @JavascriptInterface
+        public void i2pStreamClose(String id) {
+            i2p.streamClose(id);
+        }
+
         /** The phrase-anchored I2P key, so restoring the 24 words restores this phone's address. */
         @JavascriptInterface
         public String i2pAnchor(String priv) {

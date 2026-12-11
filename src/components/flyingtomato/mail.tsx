@@ -4,7 +4,9 @@ import { formatPhone } from "@/lib/flyingtomato/phonebook";
 import type { ChatFile, Circle, Peer } from "@/lib/flyingtomato/types";
 import { isOnline, readAnnouncements, readBlocked } from "@/lib/flyingtomato/presence";
 import { hasReceipt, opener, seenAt } from "@/lib/flyingtomato/delivery";
-import { deliveryState, outboxHas, sendNow } from "@/lib/flyingtomato/directory";
+import { deliveryState, fetchFileFrom, outboxHas, sendNow, transferState } from "@/lib/flyingtomato/directory";
+import { openFile, type FileRef } from "@/lib/flyingtomato/files";
+import { storageRoom } from "@/lib/flyingtomato/blobstore";
 import { standing } from "@/lib/flyingtomato/keyring";
 import { PeopleSearch } from "./people";
 import { Composer } from "./composer";
@@ -25,7 +27,7 @@ export function MailView() {
   const [showCircle, setShowCircle] = useState(false);
   const sendDirect = useFlyingTomato((s) => s.sendDirect);
   const sendCircle = useFlyingTomato((s) => s.sendCircle);
-  const sendFile = useFlyingTomato((s) => s.sendFile);
+  const shareFile = useFlyingTomato((s) => s.shareFile);
   const createCircle = useFlyingTomato((s) => s.createCircle);
   const removeMember = useFlyingTomato((s) => s.removeMember);
   const approvePeer = useFlyingTomato((s) => s.approvePeer);
@@ -69,18 +71,17 @@ export function MailView() {
 
   function sendPicked(file: File) {
     if (!thread) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const url = String(reader.result ?? "");
-      const data = url.slice(url.indexOf(",") + 1);
-      const payload: ChatFile = { name: file.name, mime: file.type || "application/octet-stream", data };
-      setBusy(true);
-      setError("");
-      void sendFile(thread.id, payload, "")
-        .catch((err) => setError(err instanceof Error ? err.message : "The file was not sent."))
-        .finally(() => setBusy(false));
-    };
-    reader.readAsDataURL(file);
+    setBusy(true);
+    setError("");
+    void (async () => {
+      // The only limit is this phone's free space: the file is kept sealed here until the contact's phone takes it.
+      const room = await storageRoom();
+      if (room !== null && file.size * 2 > room) throw new Error(`${file.name} needs about ${Math.ceil((file.size * 2) / 1e6)} MB free; this phone has ${Math.floor(room / 1e6)} MB.`);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await shareFile(thread.id, { name: file.name, mime: file.type || "application/octet-stream", bytes }, "");
+    })()
+      .catch((err) => setError(err instanceof Error ? err.message : "The file was not sent."))
+      .finally(() => setBusy(false));
   }
 
   const openChat = reading && thread != null;
@@ -192,6 +193,7 @@ export function MailView() {
                     >
                       {message.body ? <p>{message.body}</p> : null}
                       {message.file ? <Attachment file={message.file} light /> : null}
+                      {message.fileRef ? <SharedFile fileRef={message.fileRef} from={thread.id} outgoing={message.outgoing} /> : null}
                       <p className="sig-meta">
                         {clock(message.at)}
                         {message.outgoing ? <Delivery id={message.id} online={isOnline(seenAt(thread.id))} /> : null}
@@ -255,6 +257,76 @@ function Delivery({ id, online }: { id: string; online: boolean }) {
         </button>
       ) : null}
     </>
+  );
+}
+
+/** A file sent by reference: opened from this phone's file store, or fetched from the sender's phone with progress. */
+function SharedFile({ fileRef, from, outgoing }: { fileRef: FileRef; from: string; outgoing: boolean }) {
+  const [url, setUrl] = useState("");
+  const [tick, setTick] = useState(0);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let alive = true;
+    let made = "";
+    void openFile(fileRef).then((bytes) => {
+      if (!alive || !bytes) return;
+      made = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: fileRef.mime }));
+      setUrl(made);
+    });
+    return () => {
+      alive = false;
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [fileRef, tick]);
+  useEffect(() => {
+    if (url) return;
+    const id = window.setInterval(() => setTick((n) => n + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [url]);
+  const moving = transferState(fileRef.id);
+  const size = fileRef.size >= 1e6 ? `${(fileRef.size / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(fileRef.size / 1e3))} KB`;
+  if (url) {
+    return (
+      <div className="mt-2">
+        {fileRef.mime.startsWith("image/") ? <img src={url} alt={fileRef.name} className="sig-file max-h-64" /> : null}
+        <a href={url} download={fileRef.name} className="mt-1 block text-xs underline">
+          {fileRef.name} · {size}
+        </a>
+        {outgoing && moving?.state === "sending" ? (
+          <p className="text-xs">Sending {moving.have} of {moving.of} · {Math.round(moving.bytesPerSecond / 1000)} KB/s</p>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <div className="mt-2 text-xs">
+      <p>
+        {fileRef.name} · {size}
+      </p>
+      {moving?.state === "receiving" ? (
+        <p>
+          Receiving {moving.have} of {moving.of} · {Math.round(moving.bytesPerSecond / 1000)} KB/s
+        </p>
+      ) : moving?.state === "failed" || error ? (
+        <p>
+          {error || moving?.error}{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              setError("");
+              void fetchFileFrom(from, fileRef)
+                .then(() => setTick((n) => n + 1))
+                .catch((err: unknown) => setError(err instanceof Error ? err.message : "It did not come through."));
+            }}
+          >
+            Try again
+          </button>
+        </p>
+      ) : (
+        <p>Waiting for the sender's phone.</p>
+      )}
+    </div>
   );
 }
 

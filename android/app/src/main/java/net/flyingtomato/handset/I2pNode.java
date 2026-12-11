@@ -63,6 +63,7 @@ public final class I2pNode {
             json.put("anchorError", anchorError);
             json.put("acceptors", live.get());
             json.put("present", present);
+            json.put("streams", streams.size());
         } catch (Exception ignored) {
             // status is best-effort
         }
@@ -309,10 +310,18 @@ public final class I2pNode {
                     if (caller == null || caller.isEmpty()) continue;
                     // A caller that connects and then says nothing would hold this acceptor forever.
                     socket.setSoTimeout(30000);
-                    String reply = answer(DirectWire.readLine(in, DirectWire.LINE_MAX));
+                    String first = DirectWire.readLine(in, DirectWire.LINE_MAX);
+                    boolean wantsStream = first != null && "stream".equals(DirectWire.verb(first));
+                    String id = wantsStream ? "i" + streamSeq.incrementAndGet() : "";
+                    String reply = wantsStream && streams.size() >= STREAMS_MAX ? "FT1 busy" : answer(first, id);
                     OutputStream out = socket.getOutputStream();
                     out.write((reply + "\n").getBytes(StandardCharsets.UTF_8));
                     out.flush();
+                    if (wantsStream && reply.startsWith("FT1 stream-ok")) {
+                        // This socket now belongs to the stream's own reader; this acceptor goes back to accepting.
+                        adopt(id, socket);
+                        socket = null;
+                    }
                 } catch (Exception err) {
                     try {
                         Thread.sleep(2000);
@@ -337,23 +346,27 @@ public final class I2pNode {
 
     /** One inbound line, one reply. The page decides; this side only checks size, rate and the recovery phrase. */
     private String answer(String line) {
+        return answer(line, "");
+    }
+
+    private String answer(String line, String streamId) {
         if (line == null) return "FT1 refused too-large";
         if (!limiter.admit(System.currentTimeMillis())) return "FT1 busy";
         if (seeds.leaves(line)) return "FT1 refused";
         if (DirectWire.verb(line).isEmpty()) return "FT1 unknown";
         if (!present && "ping".equals(DirectWire.verb(line))) return "FT1 away";
-        String reply = askPage(line);
+        String reply = askPage(line, streamId);
         return seeds.leaves(reply) ? "FT1 refused" : reply;
     }
 
-    private String askPage(String line) {
+    private String askPage(String line, String streamId) {
         WebView view = webView;
         if (view == null) return "FT1 away";
-        String quoted = JSONObject.quote(line);
+        String quoted = JSONObject.quote(line) + "," + JSONObject.quote(streamId);
         // Pages from before this version only have __i2pInbound, which shows a notice and returns nothing.
         String script =
                 "(function(){try{if(window.__i2pLine)return String(window.__i2pLine(" + quoted + "));"
-                        + "if(window.__i2pInbound){window.__i2pInbound(" + quoted + ");return 'FT1 accepted';}"
+                        + "if(window.__i2pInbound){window.__i2pInbound(" + JSONObject.quote(line) + ");return 'FT1 accepted';}"
                         + "return 'FT1 away';}catch(e){return 'FT1 refused';}})()";
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<String> value = new AtomicReference<>(null);
@@ -374,18 +387,137 @@ public final class I2pNode {
         return DirectWire.pageReply(value.get(), "FT1 away");
     }
 
+    // ------------------------------------------------------------- open streams
+
+    /** Calls and large files keep one stream open instead of building a tunnel per line. */
+    private static final int STREAMS_MAX = 8;
+    /** A stream with no line either way for this long is closed. A call sends many lines a second. */
+    private static final int STREAM_IDLE_MS = 120000;
+    private final java.util.concurrent.ConcurrentHashMap<String, Socket> streams = new java.util.concurrent.ConcurrentHashMap<>();
+    private final AtomicInteger streamSeq = new AtomicInteger();
+
+    /** Resolves a full destination or a .b32.i2p name to the full destination, or "" when it cannot. */
+    private String resolve(String target) throws Exception {
+        String dest = target == null ? "" : target.trim();
+        if (DirectWire.b32Address(dest)) {
+            String lookup = sam("NAMING LOOKUP NAME=" + dest.toLowerCase(Locale.US) + "\n", 30000);
+            dest = lookup.contains("RESULT=OK") ? field(lookup, "VALUE") : "";
+        }
+        return DirectWire.fullDestination(dest) ? dest : "";
+    }
+
+    /**
+     * Opens a stream to another phone with a first line ("FT1 stream ...") and keeps it if that phone answers
+     * "FT1 stream-ok". Returns "FT1 open <id> <their reply>" or the refusal. Blocking.
+     */
+    public String streamOpen(String target, String first) {
+        Socket socket = null;
+        try {
+            if (!DirectWire.lineOk(first) || !"stream".equals(DirectWire.verb(first))) return "FT1 refused";
+            seeds.assertClear(first);
+            if (b32.isEmpty()) return "FT1 offline";
+            if (streams.size() >= STREAMS_MAX) return "FT1 busy";
+            String dest = resolve(target);
+            if (dest.isEmpty()) return "FT1 unreachable";
+            if (dest.equals(destination)) return "FT1 refused self";
+            socket = openSam(60000);
+            if (!exchange(socket, HELLO).contains("RESULT=OK")) return "FT1 unreachable";
+            String ready = exchange(socket, "STREAM CONNECT ID=ft DESTINATION=" + dest + " SILENT=false\n");
+            if (!ready.contains("RESULT=OK")) return "FT1 unreachable";
+            OutputStream out = socket.getOutputStream();
+            out.write((first + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            String reply = DirectWire.readLine(socket.getInputStream(), DirectWire.LINE_MAX);
+            if (reply == null || !reply.startsWith("FT1 stream-ok")) return reply == null || reply.isEmpty() ? "FT1 unreachable" : reply;
+            String id = "o" + streamSeq.incrementAndGet();
+            adopt(id, socket);
+            socket = null;
+            return "FT1 open " + id + " " + reply;
+        } catch (SecurityException refused) {
+            return "FT1 refused";
+        } catch (Exception err) {
+            return "FT1 unreachable";
+        } finally {
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (Exception ignored) {
+                    // already closed
+                }
+            }
+        }
+    }
+
+    /** One line on an open stream. False when the stream is gone or the line is not allowed. */
+    public boolean streamWrite(String id, String line) {
+        Socket socket = id == null ? null : streams.get(id);
+        if (socket == null || !DirectWire.lineOk(line) || seeds.leaves(line)) return false;
+        try {
+            synchronized (socket) {
+                OutputStream out = socket.getOutputStream();
+                out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+            return true;
+        } catch (Exception err) {
+            streamClose(id);
+            return false;
+        }
+    }
+
+    public void streamClose(String id) {
+        Socket socket = id == null ? null : streams.remove(id);
+        if (socket == null) return;
+        try {
+            socket.close();
+        } catch (Exception ignored) {
+            // already closed
+        }
+    }
+
+    /** Registers the socket and reads its lines on a thread of its own, handing each to the page in order. */
+    private void adopt(String id, Socket socket) {
+        streams.put(id, socket);
+        Thread reader =
+                new Thread(
+                        () -> {
+                            try {
+                                socket.setSoTimeout(STREAM_IDLE_MS);
+                                InputStream in = socket.getInputStream();
+                                while (streams.get(id) == socket) {
+                                    String line = DirectWire.readStreamLine(in, DirectWire.LINE_MAX);
+                                    if (line == null) break; // closed, idle too long, or a line over the cap
+                                    if (line.isEmpty() || seeds.leaves(line)) continue;
+                                    toPage(id, line);
+                                }
+                            } catch (Exception ended) {
+                                // the stream ended
+                            } finally {
+                                streamClose(id);
+                                toPage(id, null);
+                            }
+                        },
+                        "i2p-stream");
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    private void toPage(String id, String line) {
+        WebView view = webView;
+        if (view == null) return;
+        String script =
+                "window.__i2pStream&&window.__i2pStream(" + JSONObject.quote(id) + "," + (line == null ? "null" : JSONObject.quote(line)) + ")";
+        activity.runOnUiThread(() -> view.evaluateJavascript(script, null));
+    }
+
     /** One line to another phone and its one-line answer. Blocking: callers run it off the page's thread. */
     public String ask(String target, String line) {
         try {
             if (!DirectWire.lineOk(line)) return "FT1 refused";
             seeds.assertClear(line);
             if (b32.isEmpty()) return "FT1 offline";
-            String dest = target == null ? "" : target.trim();
-            if (DirectWire.b32Address(dest)) {
-                String lookup = sam("NAMING LOOKUP NAME=" + dest.toLowerCase(Locale.US) + "\n", 30000);
-                dest = lookup.contains("RESULT=OK") ? field(lookup, "VALUE") : "";
-            }
-            if (!DirectWire.fullDestination(dest)) return "FT1 unreachable";
+            String dest = resolve(target);
+            if (dest.isEmpty()) return "FT1 unreachable";
             if (dest.equals(destination)) return "FT1 refused self";
             Socket socket = openSam(60000);
             try {

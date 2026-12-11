@@ -89,6 +89,24 @@ public final class DirectWire {
     }
 
     /**
+     * One line from an open stream. Null at the end of the stream; an overlong line ends the stream (throws), since a
+     * stream cannot skip to the next line boundary safely once it has lost one.
+     */
+    public static String readStreamLine(InputStream in, int max) throws java.io.IOException {
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        boolean any = false;
+        while (true) {
+            int next = in.read();
+            if (next < 0) return any ? new String(raw.toByteArray(), StandardCharsets.UTF_8) : null;
+            any = true;
+            if (next == '\n') return new String(raw.toByteArray(), StandardCharsets.UTF_8);
+            if (next == '\r') continue;
+            if (raw.size() >= max) throw new java.io.IOException("line over the cap");
+            raw.write(next);
+        }
+    }
+
+    /**
      * evaluateJavascript hands back the script's value as JSON: a quoted string, "null", or something else.
      * Only a string that is itself a valid reply line is passed on.
      */

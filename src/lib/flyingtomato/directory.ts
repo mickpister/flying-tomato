@@ -16,7 +16,9 @@ import { TransportError } from "./transport";
 import { beat, buildCard, cardFor, commitmentOf, find, openSignedCard, publish, rememberCard, signCard, type Card, type Outcome, type Self } from "./rollup";
 import { directEnabled, installInbound, myDestination, pingPeer, sayDirect, setPresent, type PingResult } from "./direct";
 import { keepRead, keepWrite } from "./keep";
-import { consistent } from "./keyring";
+import { consistent, entries as keyringEntries, entryFor } from "./keyring";
+import { adoptStream, checkHello, openStream, signHello, type Stream } from "./stream";
+import { mayFetch, offer, receive, sealFile, serve, transferState, type FileRef } from "./files";
 import { acceptDirect, pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
@@ -702,6 +704,10 @@ export function joinCallRelay(edSecretHex: string, me: string, onPacket: CallLis
 
 export function pushCall(packet: CallPacket) {
   if (!callSecretHex) return;
+  if (!legacyClearnet()) {
+    void sendCallDirect(packet);
+    return;
+  }
   rememberPacket(packet);
   for (const [url, socket] of callSockets) flushCall(url, socket);
 }
@@ -742,6 +748,24 @@ installInbound({
       wake();
     }
     return kept;
+  },
+  stream: (raw, id) => {
+    if (!bound) return false;
+    const hello = checkHello(raw, bound.self.edPub);
+    if (!hello) return false;
+    // Only someone both phones signed for may hold a stream open to this phone.
+    const contact = keyringEntries().find((row) => row.edPub === hello.from);
+    if (!contact) return false;
+    if (hello.purpose === "call") {
+      attachCall(adoptStream(id, contact.address, "call"));
+      wake();
+      return true;
+    }
+    if (hello.purpose === "fetch" && hello.subject && mayFetch(hello.subject, hello.from)) {
+      void serve(adoptStream(id, contact.address, "fetch"), hello.subject, hello.from);
+      return true;
+    }
+    return false;
   },
   card: (raw) => {
     if (!bound) return null;
@@ -1078,6 +1102,97 @@ export async function exchangeCards(target: string): Promise<Card> {
   if (!rememberCard(card, { pin: true })) throw new TransportError("refused", `A different key is already known for @${card.handle}.`);
   return card;
 }
+
+// -------------------------------------------------------------- calls
+
+const callStreams = new Map<string, Stream>();
+const callOpening = new Map<string, CallPacket[]>();
+
+function attachCall(stream: Stream): void {
+  callStreams.get(stream.peer)?.close();
+  callStreams.set(stream.peer, stream);
+  stream.listen(
+    (line) => {
+      if (!line.startsWith("FT1 call ")) return;
+      try {
+        const packet = JSON.parse(line.slice(9)) as CallPacket;
+        // the stream is bound to one contact by its signed hello: a packet may not claim another sender
+        if (packet.from !== stream.peer) return;
+        deliverCall(packet);
+      } catch {
+        // a line this phone cannot read
+      }
+    },
+    () => {
+      if (callStreams.get(stream.peer) === stream) callStreams.delete(stream.peer);
+    },
+  );
+}
+
+/** Call packets go phone to phone over one stream per contact, opened on the first packet and kept for the call. */
+async function sendCallDirect(packet: CallPacket): Promise<void> {
+  if (!bound) return;
+  const to = packet.to;
+  const open = callStreams.get(to);
+  if (open && !open.closed) {
+    open.send(`FT1 call ${JSON.stringify(packet)}`);
+    if (packet.kind === "hangup") open.close();
+    return;
+  }
+  if (packet.kind === "frame" || packet.kind === "hangup") {
+    if (callOpening.has(to) && packet.kind !== "frame") callOpening.get(to)!.push(packet);
+    return; // audio before the stream is up is dropped, as on any live call
+  }
+  const waiting = callOpening.get(to);
+  if (waiting) {
+    waiting.push(packet);
+    return;
+  }
+  callOpening.set(to, [packet]);
+  try {
+    const contact = entryFor(to);
+    const dest = cardFor(to)?.direct;
+    if (!contact || !dest) throw new TransportError("refused", "That contact's phone has no direct address yet.");
+    const stream = await openStream(dest, signHello(bound.self.edSecret, bound.self.edPub, contact.edPub, "call"), to);
+    attachCall(stream);
+    for (const item of callOpening.get(to) ?? []) stream.send(`FT1 call ${JSON.stringify(item)}`);
+  } catch (err) {
+    tell(err instanceof Error ? `The call did not connect: ${err.message}` : "The call did not connect.");
+  } finally {
+    callOpening.delete(to);
+  }
+}
+
+// -------------------------------------------------------------- files
+
+/** Seals a file for a contact and lets that contact, and no one else, fetch it from this phone. */
+export async function shareFileTo(address: string, bytes: Uint8Array, name: string, mime: string): Promise<FileRef> {
+  const contact = entryFor(address);
+  if (!contact) throw new TransportError("refused", "Files go to contacts whose keys you both signed.");
+  const ref = await sealFile(bytes, name, mime);
+  offer(ref.id, contact.edPub);
+  return ref;
+}
+
+const fetching = new Map<string, Promise<boolean>>();
+
+/** Pulls a file a contact sent, over a stream to their phone. One fetch per file at a time. */
+export function fetchFileFrom(address: string, ref: FileRef): Promise<boolean> {
+  const running = fetching.get(ref.id);
+  if (running) return running;
+  const job = (async () => {
+    if (!bound) return false;
+    const contact = entryFor(address);
+    const dest = cardFor(address)?.direct;
+    if (!contact || !dest) throw new TransportError("refused", "That contact's phone has no direct address yet.");
+    const stream = await openStream(dest, signHello(bound.self.edSecret, bound.self.edPub, contact.edPub, "fetch", ref.id), address);
+    return receive(stream, ref);
+  })().finally(() => fetching.delete(ref.id));
+  fetching.set(ref.id, job);
+  return job;
+}
+
+export { transferState };
 
 /** Whether someone is signed in on that phone right now, asked of the phone itself. */
 export async function pingAddress(address: string): Promise<PingResult | "no-direct"> {
