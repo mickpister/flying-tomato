@@ -51,7 +51,18 @@ The 24 words, the PIN, the password, and the private keys. They are not a field 
 
 ## Build
 
-The web bundle is built from `android/web` and packed into the Gradle project. Version name `0.01`. Package `net.flyingtomato.handset`.
+The web bundle is built from `android/web` and packed into the Gradle project. Version name `0.01`. Package `net.flyingtomato.handset`. Android 8.0 (API 26) or newer.
+
+```sh
+npm run build:android                 # web bundle into android/app/src/main/assets/www
+cd android && ./gradlew assemblePhoneDebug
+```
+
+## Phone to phone, container optional
+
+Every phone runs its own I2P router (i2pd, SAM on 127.0.0.1 only). Its I2P address is derived from the 24 words, like the phone number and the keys, so restoring the words restores the address. Phones reach each other directly over that router: a one-line protocol (FT1: ping, hello, card, wire) and persistent streams for calls and files. Nothing leaves the phone except through its own router.
+
+A container ([flying-tomato-node](https://github.com/mickpister/flying-tomato-node)) is optional. Without one, invite links, chat, files and calls still work between phones that can reach each other. A container adds what a phone cannot do while it is off: a mailbox for notes, zero-knowledge discovery by name or number, seeding, and sealed backups that open only with the recovery phrase.
 
 ## Checks
 

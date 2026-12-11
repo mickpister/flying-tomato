@@ -78,3 +78,17 @@ Not verified: a real `i2pd`; Java compile of `MainActivity`/`I2pNode`; the commi
 | wallet.dat split | The file alone never opens. The phrase alone rebuilds phrase-derived accounts but not imported keys or the account list, which live only in the file. Tested. |
 
 Verified: phone `npm run test:ft` 45 pass; container `npm test` 22 pass; JUnit 9 pass; API-26 compile shows only the expected guarded sites.
+
+## Restore, screen lock, workers, READMEs (items 25, 28, 29, 30, 37, 38, 39, 75, 116, 117, 142)
+
+| Area | Change |
+|---|---|
+| `store.ts` | The PIN lock closes the session: keyring, backup key, identity and presence. Wrong PIN tries wait after five (30 s doubling to an hour) with the time on screen. |
+| `pin.ts` | New boxes are Argon2id (t 3, 19 MiB). Older SHA-512 boxes still open and are re-sealed; the fingerprint key is replaced. |
+| `AnchorMaterial.java` (new), `DeviceAnchor.java` | Pure anchor material and hash, tested by JUnit `AnchorTest`. |
+| `offload.ts`, `discovery.worker.ts` (new) | scrypt tokens and the discovery proof run in a worker. Measured stall: 88 ms inline, 6 ms with the worker. |
+| `rollup.ts` | `tokensAsync`, `buildPutAsync`; publish and exact find use them. |
+| READMEs | Container: running notes and the rate-limit table, checked against `server.mjs`. Phone: build, direct reach, optional container, checks. |
+| Tests | `tests/resilience.test.mjs` (restore on a fresh install, screen lock, old box migration), `tests/offload.test.mjs`. |
+
+Verified: phone 51 pass; container 23 pass; JUnit 11 pass; API-26 compile shows only the expected guarded sites.
