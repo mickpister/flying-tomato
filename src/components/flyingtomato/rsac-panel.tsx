@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   addName,
   compareManifests,
+  connectAsOwner,
   containerHealth,
   describeDifference,
   dropName,
@@ -10,6 +11,7 @@ import {
   mirrorManifest,
   registerOwner,
   registeredNode,
+  restoreOnto,
   rsacReady,
   setSwarmQuota,
   unlockCode,
@@ -66,6 +68,9 @@ export function RsacPanel({ dest, token }: { dest: string; token: string }) {
   const [mirrorNote, compare] = useAction();
   const [exportNote, exporter] = useAction();
   const [unlockNote, unlock] = useAction();
+  const [moveFile, setMoveFile] = useState("exports/move.ftx");
+  const [replace, setReplace] = useState(false);
+  const [restoreNote, restorer] = useAction();
   const isRegistered = registered || Boolean(where && registeredNode(where));
   const others = readSeeds().filter((seed) => seed.dest !== where);
 
@@ -78,6 +83,9 @@ export function RsacPanel({ dest, token }: { dest: string; token: string }) {
       <h2 className="text-base text-fg">Remote control</h2>
       <p className="mt-1 text-sm text-muted">
         Run your container from this phone over I2P. Register once with the admin token; after that each change is signed by a key from your recovery phrase, works once, and only for that one change. The container keeps only the public half.
+      </p>
+      <p className="mt-1 text-sm text-muted">
+        Owning a container means holding your 24 words. A phone restored from the same words is already the owner: use Reconnect. A phone without them is not, even if it is unlocked, and ownership cannot be signed over to anyone.
       </p>
       {!rsacReady() ? <p className="mt-2 text-sm text-muted">Open your account first.</p> : null}
 
@@ -93,6 +101,19 @@ export function RsacPanel({ dest, token }: { dest: string; token: string }) {
           }
         >
           Register this phone as owner
+        </Button>
+        <Button
+          variant="quiet"
+          onClick={() =>
+            void register(async () => {
+              needDest();
+              await connectAsOwner(where);
+              setRegistered(true);
+              return "Reconnected. This container already answers to your recovery phrase, so this phone is its owner without the admin token.";
+            })
+          }
+        >
+          Reconnect as owner
         </Button>
         <Button
           variant="quiet"
@@ -276,6 +297,35 @@ export function RsacPanel({ dest, token }: { dest: string; token: string }) {
       </div>
       <Note result={unlockNote} />
       {code ? <Fingerprint value={code} /> : null}
+
+      <h3 className="mt-4 text-sm text-fg">Restore onto this container</h3>
+      <p className="mt-1 text-sm text-muted">
+        On the new host, copy the archive into the container's data folder, then register this phone there. This phone makes the unlock code from your recovery phrase and sends it; the container checks every file against the archive's manifest, then restarts with the old container's address and data.
+      </p>
+      <label className="mt-2 block text-sm text-muted">
+        Archive path in the data folder
+        <input value={moveFile} onChange={(e) => setMoveFile(e.target.value)} className="mt-1 w-full rounded-full border border-line bg-raised px-3 py-2 text-sm text-fg" />
+      </label>
+      <label className="mt-2 flex items-center gap-2 text-sm text-fg">
+        <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} />
+        Replace the data already on this container
+      </label>
+      <div className="mt-2">
+        <Button
+          variant="quiet"
+          onClick={() =>
+            void restorer(async () => {
+              needDest();
+              const done = await restoreOnto(where, moveFile, replace);
+              setRegistered(false);
+              return `Restored ${done.files} files and checked them against the archive. ${done.restarting ? "The container is restarting with the old container's address; use that destination from now on." : "Restart the container to use them."}`;
+            })
+          }
+        >
+          Restore archive
+        </Button>
+      </div>
+      <Note result={restoreNote} />
     </Card>
   );
 }

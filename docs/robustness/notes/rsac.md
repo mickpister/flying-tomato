@@ -22,7 +22,7 @@ Workplan items 106, 107, 108, 109 (and the TOMATO_SWARM_MAX part of 116).
   (inside route() the variable `at` already holds this). Scopes in `RSAC.scopes`: health, seeds, swarm-size, names,
   mirror, export, join, enroll. Add a scope by appending to `RSAC.scopes` in contract.mjs (append only, copy to the phone).
 - **network**: the join list should use scope `"join"`. Phone side: `capAsk(dest, "join", "POST", "<route>", body)`
-  from rsac.ts. I did not build the join list route itself.
+  from rsac.ts. The network agent wired `/v1/discover` modes peers and sync to scope "join".
 - **names**: owner-side name management is `PUT /v1/site/:name` with a capability of scope `"names"` (adds a page
   owned by the container, as the admin token did), and `PUT /v1/site/:name {mode: "drop"}` with the admin token or a
   `names` capability removes the name (the swarm cells stay). `addName` / `dropName` in rsac.ts. A `mode: "drop"` field
@@ -61,6 +61,25 @@ Workplan items 106, 107, 108, 109 (and the TOMATO_SWARM_MAX part of 116).
   two-container comparison, export unlocked by the phone's code and refused with another phrase's.
 - `tests/support/phones.mjs`: `addContainer(dest)` adds more containers, each with its own data dir (additive).
 
-## Open / for the owner
-- The archive stays on the host; the phone only triggers it. Copying it to the new host is a manual step.
-- Owner rotation: re-register with the admin token. There is no capability to change owner.
+## Ownership (owner's decision)
+- Ownership is possession of the 24 words. The owner key is derived from them, so a phone restored from the same
+  phrase already is the owner; an unlocked phone without the phrase is not. No handover feature, by decision.
+- Phone: `connectAsOwner(dest)` learns the node key from `GET /v1/card` and proves itself with a health
+  capability; no admin token. Node screen "Reconnect as owner". Phone test: a second phone with the same phrase is
+  accepted, a different phrase is refused.
+
+## Phone-driven restore (owner's decision: keep the CLI code, add this)
+- `POST /v1/seed/mirror {mode: "archive", file}` (scope mirror): the header of an archive in the data folder.
+- `POST /v1/seed/mirror {mode: "import", file, unlock, replace?}` (scope mirror): imports with the code the phone
+  sends, re-spends the capability's nonce (the archive brings its own nonce file), and when run as the real server
+  exits after replying so Compose restarts it as the old container (old address and node key).
+- `file` is a path inside the data folder ending in `.ftx`. `*.ftx` files are never part of an archive.
+- "Holds data" (needs --replace / `replace: true`) now means files in disc, swarm, share, mirror, sites, mailbox,
+  mail, keys, or sam.key / budget.json / share-index.json / enrolled.json / handles.json / swarm.json. A fresh
+  container's own keys, net/ chain, rec/ and rsac files do not count.
+- Phone: `archiveInfo`, `restoreOnto(dest, file, replace)`; Node screen "Restore onto this container".
+- Tests: container "the phone restores an archive onto a new container over RSAC"; phone "the phone restores an
+  archive onto a new container over RSAC, and nobody else can".
+
+## Open
+- The archive stays on the host; copying it to the new host is a manual step.

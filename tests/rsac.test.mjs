@@ -127,3 +127,53 @@ test("an export is sealed for this phrase: the phone's unlock code imports it, a
   rsac.unbindRsacKey();
   assert.throws(() => rsac.unlockCode(row.archive), /Open your account first/);
 });
+
+test("ownership is the phrase: a second phone restored from the same words is the owner, another phrase is not", { skip }, async () => {
+  const B = await phone("bobby");
+  on(B);
+  const rsacB = await B.load("rsac.ts");
+  const seedB = await B.load("seed.ts");
+  // a phone with a different phrase: unlocked, but not the owner, and no way to become it without the admin token
+  rsacB.bindRsacKey(seedB.childBytes(theirs.phrase, theirs.keyring, rsacB.RSAC_INFO));
+  await assert.rejects(rsacB.connectAsOwner(CONTAINER), /answers to a different recovery phrase/);
+  await assert.rejects(rsacB.containerHealth(CONTAINER), /Register this phone/);
+  // the same 24 words restored on a new phone: same owner key, accepted without the admin token
+  rsacB.bindRsacKey(seedB.childBytes(mine.phrase, mine.keyring, rsacB.RSAC_INFO));
+  assert.equal(rsacB.ownerPub(), container.rsacOwner());
+  await rsacB.connectAsOwner(CONTAINER);
+  assert.equal((await rsacB.containerHealth(CONTAINER)).owner, true);
+  assert.equal((await rsacB.setSwarmQuota(CONTAINER, 2 * 1024 * 1024 * 1024)).swarm.max, 2 * 1024 * 1024 * 1024);
+  rsacB.unbindRsacKey();
+  on(A);
+});
+
+test("the phone restores an archive onto a new container over RSAC, and nobody else can", { skip }, async () => {
+  on(A);
+  rsac.bindRsacKey(mySeed);
+  const row = await rsac.exportContainer(CONTAINER);
+  const NEW = "E".repeat(520);
+  const fresh = await addContainer(NEW);
+  fs.mkdirSync(path.join(fresh.data, "exports"), { recursive: true });
+  fs.copyFileSync(path.join(data, row.file), path.join(fresh.data, "exports", "move.ftx"));
+  await rsac.registerOwner(NEW, fresh.server.adminToken());
+
+  const { ask } = await A.load("transport.ts");
+  const unlock = rsac.unlockCode(row.archive);
+  // the right unlock code without the owner's capability: refused
+  await assert.rejects(ask(NEW, "POST", "/v1/seed/mirror", { mode: "import", file: "exports/move.ftx", unlock }), /refused that admin token/);
+  // another phrase's phone, even after the new container was registered: refused
+  rsac.bindRsacKey(theirSeed);
+  await assert.rejects(rsac.restoreOnto(NEW, "exports/move.ftx"), /not signed by this container's owner/);
+  rsac.bindRsacKey(mySeed);
+  assert.ok(!fs.existsSync(path.join(fresh.data, "share-index.json")), "nothing was imported");
+
+  const done = await rsac.restoreOnto(NEW, "exports/move.ftx");
+  assert.equal(done.manifest, row.manifest);
+  // the same archive opened by hand: the container holds exactly that, plus the import's own nonce now spent
+  const check = fs.mkdtempSync(path.join(os.tmpdir(), "ft-check-"));
+  assert.equal(portable.importData(path.join(data, row.file), unlock, check).manifest, row.manifest);
+  const files = (dir) => portable.dataManifest(dir).files.filter((f) => f.path !== "rsac-nonces.json");
+  assert.deepEqual(files(fresh.data), files(check), "the new container holds the exported data");
+  assert.equal(fs.readFileSync(path.join(fresh.data, "admin.token"), "utf8"), container.adminToken());
+  assert.equal(rsac.registeredNode(NEW), "", "the new container restarts as the old one, so its registration is forgotten");
+});

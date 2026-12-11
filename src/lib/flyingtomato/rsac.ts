@@ -85,6 +85,28 @@ export async function registerOwner(dest: string, adminToken: string): Promise<{
   return { nodePub: String(got.nodePub), scopes: Array.isArray(got.scopes) ? got.scopes.map(String) : [] };
 }
 
+/**
+ * Ownership is possession of the 24 words. A phone restored from the same phrase derives the same owner key, so it
+ * is already the owner of every container the old phone registered: it learns the container's public key from
+ * /v1/card and proves itself with a capability. No admin token, and no handover: there is nothing to hand over.
+ */
+export async function connectAsOwner(dest: string): Promise<{ nodePub: string }> {
+  const where = dest.trim();
+  const card = reply<{ edPub?: unknown }>(await ask(where, "GET", "/v1/card"));
+  const nodePub = String(card.edPub ?? "");
+  if (!/^[0-9a-f]{64}$/.test(nodePub)) throw new Error("The container's card was not readable.");
+  const body = { mode: "health" };
+  try {
+    reply(await ask(where, "POST", "/v1/seed/list", { ...body, cap: mintCapability(nodePub, "health", "POST", "/v1/seed/list", body) }));
+  } catch (err) {
+    const text = err instanceof Error ? err.message : "";
+    if (/not signed by this container's owner/.test(text)) throw new Error("This container answers to a different recovery phrase. This phone is not its owner.");
+    throw err;
+  }
+  keepWrite(NODES_KEY, [...nodes().filter((n) => n.dest !== where), { dest: where, nodePub, at: Date.now() }]);
+  return { nodePub };
+}
+
 export function forgetOwner(dest: string): void {
   keepWrite(NODES_KEY, nodes().filter((n) => n.dest !== dest.trim()));
 }
@@ -216,4 +238,25 @@ export function unlockCode(archiveId: string): string {
   } finally {
     xSecret.fill(0);
   }
+}
+
+/** The header of an archive already copied onto a container's host (a path inside its data folder). */
+export function archiveInfo(dest: string, file: string) {
+  return capAsk<{ archive: string; manifest: string; files: number; owner: string; at: number }>(dest, "mirror", "POST", "/v1/seed/mirror", { mode: "archive", file: file.trim() });
+}
+
+/**
+ * Phone-driven restore: reads the archive id from the new container, makes the unlock code from the phrase here, and
+ * sends it with an owner capability. The container checks the manifest, swaps its data and restarts as the old
+ * container, with the old address and keys, so this phone forgets the new one's registration.
+ */
+export async function restoreOnto(dest: string, file: string, replace = false): Promise<{ files: number; manifest: string; restarting: boolean }> {
+  const info = await archiveInfo(dest, file);
+  const unlock = unlockCode(info.archive);
+  const body: Record<string, unknown> = { mode: "import", file: file.trim(), unlock };
+  if (replace) body.replace = true;
+  const done = await capAsk<{ files?: number; manifest?: string; verified?: boolean; restarting?: boolean }>(dest, "mirror", "POST", "/v1/seed/mirror", body);
+  if (done.verified !== true || done.manifest !== info.manifest) throw new Error("The container did not confirm the import against the archive's manifest.");
+  forgetOwner(dest);
+  return { files: Number(done.files) || 0, manifest: String(done.manifest), restarting: done.restarting === true };
 }
