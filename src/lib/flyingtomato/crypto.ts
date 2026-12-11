@@ -231,6 +231,30 @@ export async function verifyCert(cert: Certificate, spki: Uint8Array): Promise<b
   );
 }
 
+/**
+ * The handset chain: exactly one self-issued RSA-4096 root (CA true, issuer = its own fingerprint, key = the
+ * account's root key), and every other certificate an end-entity (CA false) issued by that root and signed by it.
+ */
+export async function verifyChain(certs: Certificate[], spkiB64: string): Promise<boolean> {
+  try {
+    const spki = b64ToBytes(spkiB64);
+    const rootFp = fingerprint(spki);
+    const roots = certs.filter((cert) => cert.purpose === "root");
+    if (roots.length !== 1) return false;
+    const root = roots[0]!;
+    if (!root.ca || root.issuer !== rootFp || root.publicKey !== spkiB64 || root.publicKeyAlg !== "rsa-4096") return false;
+    if (!(await verifyCert(root, spki))) return false;
+    for (const cert of certs) {
+      if (cert === root) continue;
+      if (cert.ca || cert.purpose !== "endpoint" || cert.issuer !== rootFp) return false;
+      if (!(await verifyCert(cert, spki))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function certUsable(cert: Certificate, now = Date.now()): boolean {
   return cert.status === "active" && cert.notBefore <= now && now <= cert.notAfter;
 }

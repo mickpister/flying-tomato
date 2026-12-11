@@ -19,6 +19,7 @@ import {
   signStatement,
   utf8,
   verifyCert,
+  verifyChain,
   walkGarlic,
   wrapGarlic,
   generateAgreement,
@@ -39,6 +40,7 @@ import { childBytes, phoneFromMnemonic } from "./seed";
 import { anchorAddress } from "./direct";
 import { i2pInfo, i2pKeysFrom } from "./i2pkey";
 import { keepRead } from "./keep";
+import { BACKUP_INFO, bindBackupKey, unbindBackupKey } from "./backup";
 import { KEYRING_INFO, acceptCertOfMe, bindKeyring, entryFor, signContact, unbindKeyring } from "./keyring";
 import { cardFor } from "./rollup";
 import { isFileRef, openFile, type FileRef } from "./files";
@@ -322,15 +324,7 @@ function buildThreads(
 }
 
 async function checkChain(certs: Certificate[], spkiB64: string): Promise<boolean> {
-  const spki = b64ToBytes(spkiB64);
-  const root = certs.find((cert) => cert.purpose === "root");
-  if (!root) return false;
-  if (!(await verifyCert(root, spki))) return false;
-  for (const cert of certs) {
-    if (cert.purpose === "root") continue;
-    if (!(await verifyCert(cert, spki))) return false;
-  }
-  return true;
+  return verifyChain(certs, spkiB64);
 }
 
 function peerFromCard(card: Announcement): Peer {
@@ -387,6 +381,7 @@ let sessionOpenFor = "";
 function closeSession() {
   sessionOpenFor = "";
   unbindKeyring();
+  unbindBackupKey();
   unbindIdentity();
 }
 
@@ -439,7 +434,7 @@ function announceSecrets(secrets: SessionSecrets) {
   });
   // Containers over I2P: bind this identity, then keep its listing and its beat current.
   bindIdentity(
-    { handle: secrets.handle, displayName: secrets.displayName, phone, edSecret: secrets.edSecret, edPub: secrets.edPub, xPub: secrets.xPub, kemPub: secrets.kemPub },
+    { handle: secrets.handle, displayName: secrets.displayName, phone, edSecret: secrets.edSecret, edPub: secrets.edPub, xPub: secrets.xPub, kemPub: secrets.kemPub, root },
     { xSecret: secrets.xSecret, kemSecret: secrets.kemSecret },
   );
   if (sessionOpenFor !== secrets.edPub) {
@@ -452,6 +447,9 @@ function announceSecrets(secrets: SessionSecrets) {
     } finally {
       ringKey.fill(0);
     }
+    const backupKey = childBytes(secrets.mnemonic, secrets.keyring, BACKUP_INFO);
+    bindBackupKey(backupKey);
+    backupKey.fill(0);
     // Contacts accepted before the keyring existed are signed into it once, so calls and files reach them too.
     for (const peer of loadMesh().peers) {
       if (!peer.trusted || isLabAddress(peer.address) || !peer.edPub || !peer.xPub || !peer.kemPub || entryFor(peer.address)) continue;

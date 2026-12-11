@@ -13,7 +13,8 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { canon, isHex, lines, normHandle, normPhone, seal, tokenAndSeal, unseal } from "./contract.mjs";
+import { canon, cardBindingsOk, childOf, isHex, lines, normHandle, normPhone, seal, tokenAndSeal, unseal } from "./contract.mjs";
+import { readBook } from "./phonebook.ts";
 import { isRecord, keepRead, keepWrite } from "./keep.ts";
 import { signRoll2, verifyRoll2 } from "./keyroll.ts";
 import { isDestination } from "./i2pkey.ts";
@@ -31,6 +32,8 @@ export type Self = {
   kemPub: string;
   /** This phone's I2P destination, set by the caller when direct reach is on. */
   direct?: string;
+  /** SHA-256 of the account's RSA-4096 root key (SPKI), when the caller knows it. */
+  root?: string;
 };
 
 /** What anyone may read about a listed person, and what a private person's sealed copies contain. No phone number. */
@@ -46,6 +49,10 @@ export type Card = {
   home: string[];
   /** This phone's own I2P destination, when it accepts direct streams. Covered by every signature the card travels under. */
   direct?: string;
+  /** childOf(edPub): the user child hash market shops carry too. Absent only on 0.01 cards. */
+  child?: string;
+  /** SHA-256 of the account's RSA-4096 root key, so a phone book entry can be matched to the same root. */
+  root?: string;
 };
 
 export type Found = { card: Card; listed: boolean; online: boolean; ageMs: number; exact: boolean };
@@ -96,6 +103,8 @@ export function buildCard(self: Self, home = homeSeeds(), direct = self.direct ?
     tp,
     rollSig2: signRoll2(self.edSecret, tp, roll, self.xPub, self.kemPub),
     home: home.slice(0, 3),
+    child: childOf(self.edPub),
+    ...(isHex(self.root, 32) ? { root: self.root } : {}),
   };
 }
 
@@ -192,6 +201,7 @@ export const isCard = (v: unknown): v is Card =>
   typeof v.kemPub === "string" &&
   /^[0-9a-f]{2,6000}$/.test(v.kemPub) &&
   isHex(v.edPub, 32) &&
+  cardBindingsOk(v) &&
   isHex(v.tp, 32) &&
   isHex(v.rollSig2, 64) &&
   typeof v.roll === "number" &&
@@ -355,6 +365,9 @@ export function rememberCard(card: Card, options: { pin?: boolean } = {}): boole
   const address = `${card.handle}@flyingtomato`;
   const prior = map[address];
   if (options.pin && prior && prior.edPub !== card.edPub) return false;
+  // A phone book entry made from a signed root names that root; a card for the same name under another root is not them.
+  const booked = card.root ? readBook().find((row) => row.handle === card.handle) : undefined;
+  if (booked?.root && booked.root !== card.root) return false;
   if (prior && prior.edPub === card.edPub && card.roll < prior.roll) return false;
   map[address] = { ...card, at: Date.now() };
   const keys = Object.keys(map);

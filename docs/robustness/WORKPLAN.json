@@ -10,9 +10,9 @@
     "Commit and push after each verified batch; keep ANCHOR.json, CHANGELOG.md and WORKPLAN.json identical in both repos."
   ],
   "counts": {
-    "done": 76,
-    "partial": 13,
-    "open": 61
+    "done": 83,
+    "partial": 10,
+    "open": 57
   },
   "items": [
     {
@@ -118,36 +118,36 @@
       "id": 15,
       "area": "B. Identity anchored to the 24 words",
       "title": "Phrase alone does not restore a container; container backup alone does not open without the phrase",
-      "status": "partial",
-      "acceptance": "document and test: restore flow needs both; a container mirror blob is AES-GCM under a phrase key"
+      "status": "done",
+      "evidence": "src/lib/flyingtomato/backup.ts seals every container backup with AES-256-GCM under childBytes(phrase, keyring, 'allium/backup/v1') with the backup name as AAD; tests/resilience.test.mjs 'a keyring backup on the person's own container needs both the container copy and the phrase' (container holds ciphertext only; another phrase cannot open it; the phrase with no container copy has nothing to restore) and 'a file backup is sealed under the phrase key and bound to its name'. Node screen: the private-backup checkbox now seals before sending."
     },
     {
       "id": 16,
       "area": "B. Identity anchored to the 24 words",
       "title": "wallet.dat needs phrase plus the file (separate from container backup)",
-      "status": "partial",
-      "acceptance": "test that openWalletDat fails without the file and without the phrase; document the 2-of-2 split"
+      "status": "done",
+      "evidence": "tests/resilience.test.mjs 'wallet.dat opens only with the phrase that sealed it, and an imported key lives only in the file'. The split as built: the file alone never opens (AES-GCM under allium/walletdat/v1); the phrase alone rebuilds every phrase-derived account but not an imported key or the account history, which live only in the file. Documented in CHANGELOG.md."
     },
     {
       "id": 17,
       "area": "B. Identity anchored to the 24 words",
       "title": "Root certificate (RSA-4096) signs the handset certificate; chain verified on load",
-      "status": "partial",
-      "acceptance": "unit test: rootCert signs deviceCert, CA=false on the device cert, tampered cert refused"
+      "status": "done",
+      "evidence": "crypto.ts verifyChain (store.ts checkChain now uses it): one self-issued root with CA true and the account's root key, every other certificate CA false, issued by and signed by that root. tests/resilience.test.mjs 'the RSA-4096 root signs the handset certificate; CA is false below the root; a tampered chain is refused'."
     },
     {
       "id": 18,
       "area": "B. Identity anchored to the 24 words",
       "title": "Child hash (allium/user/v1 over edPub) bound to the handle in discovery cards",
-      "status": "open",
-      "acceptance": "card carries childHash(edPub); openRecord and openSignedCard check it; market shops use the same value"
+      "status": "done",
+      "evidence": "contract.mjs childOf/cardBindingsOk (both repos, vendored byte-identical); rollup.ts buildCard adds child, isCard (so openRecord and openSignedCard) checks it; container discoverPut refuses a listed card whose child does not match. Tests: phone tests/resilience.test.mjs 'a card carries the user child hash and the root fingerprint...' (childOf equals child.ts childHash, the market value); node tests/server.test.mjs 'discovery: a card's child hash must match its key...'."
     },
     {
       "id": 19,
       "area": "B. Identity anchored to the 24 words",
       "title": "Root certificate fingerprint carried in the signed discovery card and checked",
-      "status": "open",
-      "acceptance": "card.root = fingerprint(rsaSpki); signature covers it; phonebook root matches"
+      "status": "done",
+      "evidence": "rollup.ts Card.root = SHA-256 of the RSA SPKI, passed from store.ts bindIdentity; covered by the card signature and the record signature; rememberCard refuses a card whose root differs from the phone book entry for that name. tests/resilience.test.mjs 'a card carries the user child hash and the root fingerprint, both under its signature, and both are checked'."
     },
     {
       "id": 20,
@@ -160,8 +160,8 @@
       "id": 21,
       "area": "B. Identity anchored to the 24 words",
       "title": "PCH message start bound to the root certificate (bulb header names the sender's child hash)",
-      "status": "open",
-      "acceptance": "design note + test: a bulb whose child hash does not match the signed card is refused; PCH_NET unchanged"
+      "status": "done",
+      "evidence": "src/lib/flyingtomato/pchsign.ts: a SENDER clove (type 4, first) carries edPub, childOf(edPub), time and a signature over every other clove; openSignedBulb refuses a bulb whose child hash does not match the sender's card. PCH header and PCH_NET unchanged. tests/resilience.test.mjs 'a storm bulb names its sender's child hash...'."
     },
     {
       "id": 22,
@@ -412,8 +412,8 @@
       "id": 57,
       "area": "D. Introduction, acceptance and cross-signing",
       "title": "Keyring backup to the person's own container (sealed blob, needs phrase to open)",
-      "status": "open",
-      "acceptance": "sealedKeyring() stored via an existing mirror route; restoreKeyring merges; test both-required"
+      "status": "done",
+      "evidence": "backup.ts backupKeyring/restoreKeyringFrom over the existing /v1/seed/mirror and /v1/seed/restore routes; Node screen 'Contacts backup' card (Back up contacts, Restore contacts, plain result). tests/resilience.test.mjs 'a keyring backup on the person's own container needs both the container copy and the phrase'."
     },
     {
       "id": 58,

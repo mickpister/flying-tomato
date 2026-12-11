@@ -145,6 +145,8 @@ export async function phone(name) {
   p.files = await load("files.ts");
   p.keyring = await load("keyring.ts");
   p.blobs = await load("blobstore.ts");
+  p.backup = await load("backup.ts");
+  p.load = load;
   p.server = vite;
   const keys = p.i2pkey.i2pKeysFrom(new Uint8Array(96).map((_, i) => (i * 13 + name.length * 7 + name.charCodeAt(0)) & 255));
   p.dest = keys.dest;

@@ -63,3 +63,18 @@ Not verified: a real `i2pd`; Java compile of `MainActivity`/`I2pNode`; the commi
 | `server.mjs` | A refused claim names what is taken. A second phrase whose 10 digits collide is told the number is registered to another key and that its own number does not change. |
 | `package.json` (phone) | `npm run check` runs typecheck and every test file. README documents the Gradle unit tests. |
 | Workplan | Item 70 redefined (relay only for keyring contacts; `notransit` stays true) and folded with item 140. |
+
+## Backups, certificate chain and identity bindings (items 15, 16, 17, 18, 19, 21, 57)
+
+| Area | Change |
+|---|---|
+| `backup.ts` (new) | Container backups sealed with AES-256-GCM under `allium/backup/v1` (phrase-derived), the backup name bound as AAD. Keyring backup and restore over the existing mirror routes; restore merges and never rolls a contact back. Key bound at sign-in, wiped at lock. |
+| Node screen | The private-backup checkbox now seals files before they leave; restore opens them with the phrase and offers the file. New "Contacts backup" card. |
+| `crypto.ts` `verifyChain` | The handset chain is checked strictly: one self-issued root (CA true, the account's root key), everything else CA false, issued and signed by that root. |
+| `contract.mjs` (both repos) | `childOf` and `cardBindingsOk` appended. Cards may carry `child` and `root`; when present they must match. 0.01 cards without them are still accepted. |
+| `rollup.ts`, `store.ts` | Cards carry the child hash and the root fingerprint. A card whose root differs from the phone book entry for that name is not remembered. |
+| `pchsign.ts` (new) | Storm bulbs name their sender in a signed first clove; a bulb whose child hash does not match the sender's card is refused. Header and `PCH_NET` unchanged. |
+| `server.mjs` | Listed cards with a child hash or root that does not match are refused. |
+| wallet.dat split | The file alone never opens. The phrase alone rebuilds phrase-derived accounts but not imported keys or the account list, which live only in the file. Tested. |
+
+Verified: phone `npm run test:ft` 45 pass; container `npm test` 22 pass; JUnit 9 pass; API-26 compile shows only the expected guarded sites.

@@ -10,7 +10,7 @@
  */
 import { gcm } from "@noble/ciphers/aes.js";
 import { scrypt } from "@noble/hashes/scrypt.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 export const CONTRACT = 1;
@@ -183,3 +183,22 @@ export function minePow(cell, bits = MAILBOX_POW_BITS) {
 
 /** Owner line for a dins site, so a name cannot be taken over by whoever writes next. */
 lines.site = (name, bodyHashHex, edPub, ts) => `flying-tomato-site-v1|${name}|${bodyHashHex}|${edPub}|${ts}`;
+
+// ------------------------------------------------- identity bindings in a card
+
+/**
+ * The user child hash: SHA-512 over "allium/user/v1", a zero byte and the ed25519 key. The same value the phone's
+ * child.ts computes and market shops carry. A discovery card may carry it as `child`, and a card may carry the
+ * account's RSA-4096 root fingerprint (SHA-256 of the SPKI) as `root`. Both are optional for 0.01 cards; when present
+ * they are covered by the card's signature and must be well formed, and `child` must match the card's key.
+ */
+export function childOf(edPub) {
+  return bytesToHex(sha512(concatBytes(utf8ToBytes("allium/user/v1"), new Uint8Array([0]), hexToBytes(edPub))));
+}
+
+export function cardBindingsOk(card) {
+  if (!card || typeof card !== "object") return false;
+  if (card.child !== undefined && (!isHex(card.edPub, 32) || card.child !== childOf(card.edPub))) return false;
+  if (card.root !== undefined && !isHex(card.root, 32)) return false;
+  return true;
+}

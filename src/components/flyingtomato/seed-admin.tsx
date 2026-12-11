@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { noteSeed } from "@/lib/flyingtomato/alive";
+import { backupKeyring, backupReady, backupTo, restoreFrom, restoreKeyringFrom } from "@/lib/flyingtomato/backup";
 import { listingStatus } from "@/lib/flyingtomato/directory";
 import { addSeed, removeSeed, readSeeds } from "@/lib/flyingtomato/seeds";
 import { VERSION } from "@/lib/flyingtomato/node-link";
@@ -21,6 +22,21 @@ export function SeedAdmin() {
   const [mirror, setMirror] = useState(false);
   const [status, setStatus] = useState<Status | null>(null);
   const [seedsNow, setSeedsNow] = useState(() => readSeeds());
+  const [restored, setRestored] = useState<{ name: string; url: string; bytes: number } | null>(null);
+  const [backupNote, setBackupNote] = useState("");
+
+  async function sealed(run: () => Promise<string>) {
+    if (!dest.trim() || !token.trim()) {
+      setBackupNote("Enter your container's destination and admin token above first.");
+      return;
+    }
+    setBackupNote("Working…");
+    try {
+      setBackupNote(await run());
+    } catch (err) {
+      setBackupNote(err instanceof Error ? err.message : "The container did not answer.");
+    }
+  }
 
   async function call(path: string, body: Record<string, unknown>) {
     const native = bridge();
@@ -150,15 +166,52 @@ export function SeedAdmin() {
               const data = btoa(binary);
               const label = name || file.name;
               void call("/v1/seed/file", { name: label, data }).then(() => {
-                if (mirror) void call("/v1/seed/mirror", { name: label, data });
+                if (mirror) void sealed(async () => `Private backup of ${label} sealed with your recovery phrase (${await backupTo(dest.trim(), token.trim(), label, bytes)} bytes). The container cannot read it.`);
               });
             };
             reader.readAsArrayBuffer(file);
           }}
         />
         <div className="mt-3">
-          <Button variant="quiet" onClick={() => void call("/v1/seed/restore", { name })}>
+          <Button
+            variant="quiet"
+            onClick={() =>
+              void sealed(async () => {
+                const bytes = await restoreFrom(dest.trim(), token.trim(), name.trim());
+                if (restored) URL.revokeObjectURL(restored.url);
+                setRestored({ name: name.trim(), url: URL.createObjectURL(new Blob([new Uint8Array(bytes)])), bytes: bytes.length });
+                return `Restored ${name.trim()} and opened it with your recovery phrase.`;
+              })
+            }
+          >
             Restore private backup
+          </Button>
+        </div>
+        {restored ? (
+          <a className="mt-2 block text-sm text-fg underline" href={restored.url} download={restored.name}>
+            Open {restored.name} ({restored.bytes} bytes)
+          </a>
+        ) : null}
+        {backupNote ? <p className="mt-2 text-sm text-muted">{backupNote}</p> : null}
+      </Card>
+      <Card>
+        <h2 className="text-base text-fg">Contacts backup</h2>
+        <p className="mt-1 text-sm text-muted">
+          Your signed contacts can be kept on your own container. They are sealed with a key from your recovery phrase before they leave this phone, so the container cannot read them, and the phrase alone cannot bring them back. A restore needs both.
+        </p>
+        {!backupReady() ? <p className="mt-2 text-sm text-muted">Open your account first.</p> : null}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button onClick={() => void sealed(async () => `Contacts backed up, sealed (${await backupKeyring(dest.trim(), token.trim())} bytes).`)}>Back up contacts</Button>
+          <Button
+            variant="quiet"
+            onClick={() =>
+              void sealed(async () => {
+                const added = await restoreKeyringFrom(dest.trim(), token.trim());
+                return added ? `${added} contact${added === 1 ? "" : "s"} restored. Contacts already on this phone were kept as they are.` : "Nothing new to restore. Every contact in the backup is already on this phone.";
+              })
+            }
+          >
+            Restore contacts
           </Button>
         </div>
       </Card>

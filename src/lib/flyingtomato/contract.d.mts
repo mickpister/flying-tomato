@@ -51,3 +51,5 @@ export const lines: {
   proofContext(th: string, tp: string, ts: number, nodePub: string): string;
   site(name: string, bodyHashHex: string, edPub: string, ts: number): string;
 };
+export function childOf(edPub: string): string;
+export function cardBindingsOk(card: unknown): boolean;
