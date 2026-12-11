@@ -64,6 +64,9 @@ globalThis.Tomato = {
   i2pPresent: (flag) => {
     active.present = flag;
   },
+  saveLockKey: (hex) => {
+    active.lockKey = hex;
+  },
   i2pAnchor: (priv) => {
     active.anchor = priv;
     return "changed";
