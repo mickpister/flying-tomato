@@ -54,6 +54,7 @@ export const lines: {
   nameContext(token: string, ts: number, nodePub: string): string;
   born(nodePub: string, at: number): string;
   nameSeen(id: string, nodePub: string, born: number, at: number): string;
+  capability(nodePub: string, owner: string, scope: string, method: string, routePath: string, bodyHashHex: string, exp: number, nonce: string): string;
 };
 export function childOf(edPub: string): string;
 export function cardBindingsOk(card: unknown): boolean;
@@ -85,3 +86,5 @@ export function nameBindingFault(
 export function nameProofNode(b: unknown): string;
 export function nameSeenOk(record: { body: unknown; seen: unknown }, verifySig: (line: string, sig: string, pub: string) => boolean, now?: number): boolean;
 export function nameWins(a: NameRecord, b: NameRecord): boolean;
+export const RSAC: { info: string; scopes: string[]; maxTtlMs: number; ttlMs: number };
+export function capabilityBodyHash(body: Record<string, unknown>): string;

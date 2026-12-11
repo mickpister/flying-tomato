@@ -316,3 +316,29 @@ export function nameWins(a, b) {
   if (a.seen.node !== b.seen.node) return a.seen.node < b.seen.node;
   return a.body.edPub < b.body.edPub;
 }
+
+// ------------------------------------------------- remote server access control
+
+/**
+ * RSAC: the owner drives their own container from the phone over I2P. The owner key is an ed25519 key from the
+ * phrase (childBytes info "allium/rsac/v1"); the container learns only its public key, registered once with the
+ * admin token. A capability is a one-use, short-lived grant signed by that key for one scope, one container, one
+ * route and one exact request body. The container records each nonce until the capability expires.
+ */
+export const RSAC = {
+  info: "allium/rsac/v1",
+  scopes: ["health", "seeds", "swarm-size", "names", "mirror", "export", "join", "enroll"],
+  /** Longest life a capability may claim. The container refuses anything longer, so its nonce record stays small. */
+  maxTtlMs: 24 * 60 * 60 * 1000,
+  ttlMs: 5 * 60 * 1000,
+};
+
+/** The request a capability covers: the body as sent, without the capability itself and without any admin token. */
+export function capabilityBodyHash(body) {
+  const rest = {};
+  for (const key of Object.keys(body || {})) if (key !== "cap" && key !== "token") rest[key] = body[key];
+  return bytesToHex(sha256(utf8ToBytes(canon(rest))));
+}
+
+lines.capability = (nodePub, owner, scope, method, routePath, bodyHashHex, exp, nonce) =>
+  `flying-tomato-capability-v1|${nodePub}|${owner}|${scope}|${method}|${routePath}|${bodyHashHex}|${exp}|${nonce}`;

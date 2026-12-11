@@ -41,6 +41,7 @@ import { anchorAddress } from "./direct";
 import { i2pInfo, i2pKeysFrom } from "./i2pkey";
 import { keepRead } from "./keep";
 import { BACKUP_INFO, bindBackupKey, unbindBackupKey } from "./backup";
+import { RSAC_INFO, bindRsacKey, unbindRsacKey } from "./rsac";
 import { KEYRING_INFO, acceptCertOfMe, bindKeyring, entryFor, signContact, unbindKeyring } from "./keyring";
 import { cardFor } from "./rollup";
 import { isFileRef, openFile, type FileRef } from "./files";
@@ -382,6 +383,7 @@ function closeSession() {
   sessionOpenFor = "";
   unbindKeyring();
   unbindBackupKey();
+  unbindRsacKey();
   unbindIdentity();
 }
 
@@ -450,6 +452,10 @@ function announceSecrets(secrets: SessionSecrets) {
     const backupKey = childBytes(secrets.mnemonic, secrets.keyring, BACKUP_INFO);
     bindBackupKey(backupKey);
     backupKey.fill(0);
+    // The owner key for the person's own container (RSAC). Only its public half ever leaves the phone.
+    const rsacKey = childBytes(secrets.mnemonic, secrets.keyring, RSAC_INFO);
+    bindRsacKey(rsacKey);
+    rsacKey.fill(0);
     // Contacts accepted before the keyring existed are signed into it once, so calls and files reach them too.
     for (const peer of loadMesh().peers) {
       if (!peer.trusted || isLabAddress(peer.address) || !peer.edPub || !peer.xPub || !peer.kemPub || entryFor(peer.address)) continue;
