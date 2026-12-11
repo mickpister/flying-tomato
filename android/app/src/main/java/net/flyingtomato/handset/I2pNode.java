@@ -64,6 +64,8 @@ public final class I2pNode {
             json.put("acceptors", live.get());
             json.put("present", present);
             json.put("streams", streams.size());
+            json.put("bandwidth", runningBand.isEmpty() ? bandClass() : runningBand);
+            json.put("transit", false);
         } catch (Exception ignored) {
             // status is best-effort
         }
@@ -159,13 +161,9 @@ public final class I2pNode {
         copyAssets("i2pd/certificates", new File(dir, "certificates"));
         File conf = new File(dir, "i2pd.conf");
         File logFile = new File(dir, "i2pd.log");
-        write(
-                conf,
-                "ipv4=true\nipv6=false\nnotransit=true\nbandwidth=L\nnat=false\nupnp.enabled=false\n"
-                        + "sam.enabled=true\nsam.address=127.0.0.1\nsam.port=7656\n"
-                        + "log=file\nloglevel=warn\nlogfile="
-                        + logFile.getAbsolutePath()
-                        + "\ndaemon=false\n");
+        String band = bandClass();
+        write(conf, DirectWire.routerConf(band, logFile.getAbsolutePath()));
+        runningBand = band;
         File packed = new File(activity.getApplicationInfo().nativeLibraryDir, "libi2pd.so");
         if (!packed.isFile()) throw new IllegalStateException("The I2P router binary is not in this build.");
         // Another app's SAM port is never used: it could read every stream this phone opens.
@@ -282,6 +280,48 @@ public final class I2pNode {
             new File(dir, "anchor.refused").delete();
             Socket current = sessionSocket;
             if (current != null) current.close();
+            return "changed";
+        } catch (Exception err) {
+            return "refused";
+        }
+    }
+
+    // ------------------------------------------------------------- bandwidth class
+
+    /** The class the running router was started with, for the Node screen. */
+    private volatile String runningBand = "";
+
+    private String bandClass() {
+        try {
+            File file = new File(dataDir(), "bandwidth.txt");
+            String cls = file.isFile() ? DirectWire.bandClass(read(file)) : null;
+            return cls == null ? "L" : cls;
+        } catch (Exception err) {
+            return "L";
+        }
+    }
+
+    /**
+     * Takes the class the page chose from measured throughput. The router restarts only when the class changes:
+     * "same" when it is already the class, "changed" when it was saved and the router is restarting, "refused" else.
+     */
+    public String setBandwidth(String value) {
+        String cls = DirectWire.bandClass(value);
+        if (cls == null) return "refused";
+        try {
+            if (cls.equals(bandClass()) && (runningBand.isEmpty() || cls.equals(runningBand))) return "same";
+            File dir = dataDir();
+            if (!dir.mkdirs() && !dir.isDirectory()) return "refused";
+            writeAtomic(new File(dir, "bandwidth.txt"), cls);
+            Process running = router;
+            if (running != null && !cls.equals(runningBand)) {
+                // the session loop sees the router gone and starts it again with the new configuration
+                running.destroy();
+                // let the old router let go of its port before the session loop starts the new one
+                running.waitFor(5, TimeUnit.SECONDS);
+                Socket current = sessionSocket;
+                if (current != null) current.close();
+            }
             return "changed";
         } catch (Exception err) {
             return "refused";

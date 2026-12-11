@@ -1,6 +1,6 @@
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { verifyRoll, verifyRoll2 } from "./keyroll";
 import { readBook } from "./phonebook";
 import { assertClear, phraseMaterial } from "./vault";
@@ -20,6 +20,8 @@ import { keepRead, keepWrite } from "./keep";
 import { consistent, entries as keyringEntries, entryFor } from "./keyring";
 import { adoptStream, checkHello, openStream, signHello, type Stream } from "./stream";
 import { mayFetch, offer, receive, sealFile, serve, transferState, type FileRef } from "./files";
+import { MAX_SEATS, RelayRefused, TOO_MANY, joinRelay, newTicket, type RelayLink } from "./relay";
+import type { CallPhase, CallRoute, CallStatus, CallVia } from "./callstatus";
 import { acceptDirect, pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
@@ -35,9 +37,19 @@ const STORM_KIND = 30428;
 const CALL_KIND = 30429;
 
 export type CallPacket = {
-  kind: "offer" | "answer" | "frame" | "hangup";
+  /** decline and busy answer an offer; they were added after 0.01 and older phones ignore them. */
+  kind: "offer" | "answer" | "frame" | "hangup" | "decline" | "busy";
   from: string;
+  /** An address, or "*" for everyone in a group call. */
   to: string;
+  /** A group call's id. */
+  group?: string;
+  /** A group's (or relayed call's) people in seat order, host first. Only inside sealed invites and streams. */
+  members?: string[];
+  /** The relay room, on an offer that goes through a container. Only inside a sealed invite. */
+  via?: CallVia;
+  /** This phone only: which path to try. Never sent. */
+  prefer?: "direct" | "relay";
   fromName?: string;
   envelope?: unknown;
   seq?: number;
@@ -639,18 +651,6 @@ function flushCall(url: string, socket: WebSocket) {
   for (const packet of callQueue.values()) sendPacket(socket, url, packet);
 }
 
-function deliverCall(packet: CallPacket) {
-  if (!packet?.kind || packet.to !== callSelf || packet.from === callSelf) return;
-  const key = packetKey(packet);
-  if (callSeen.has(key)) return;
-  callSeen.add(key);
-  if (callSeen.size > 400) {
-    const first = callSeen.values().next().value;
-    if (first) callSeen.delete(first);
-  }
-  for (const listener of callListeners) listener(packet);
-}
-
 function ensureCallSockets() {
   if (!callSelf) return;
   if (!legacyClearnet()) {
@@ -716,7 +716,7 @@ export function joinCallRelay(edSecretHex: string, me: string, onPacket: CallLis
 export function pushCall(packet: CallPacket) {
   if (!callSecretHex) return;
   if (!legacyClearnet()) {
-    void sendCallDirect(packet);
+    void sendCall(packet);
     return;
   }
   rememberPacket(packet);
@@ -1159,43 +1159,146 @@ export async function exchangeCards(target: string): Promise<Card> {
 
 // -------------------------------------------------------------- calls
 
+/*
+ * A call goes phone to phone when it can: one stream per contact, opened on the offer and kept for the call. When the
+ * other phone has no direct address, or does not answer, and this phone has a container, the call goes through the
+ * container's relay instead (relay.ts): the offer travels as a sealed note (direct first, mailbox fallback) carrying
+ * the room's ticket and key, and every later packet is sealed for the room before the container forwards it.
+ *
+ * Group calls (up to MAX_SEATS people, host included) are forwarded, never mixed: each sender's frame goes to every
+ * other person, through the container's room when there is one, and otherwise through the host's phone, which relays
+ * only between its own keyring contacts. Each phone mixes what it hears itself.
+ *
+ * Every call has a status the call screen shows (callstatus.ts): connecting, ringing, connected (direct or relayed),
+ * no direct address, declined, busy, container full, group full, did not connect, ended.
+ */
+
 const callStreams = new Map<string, Stream>();
 const callOpening = new Map<string, CallPacket[]>();
+
+type Leg = { peer: string; route?: CallRoute; via?: CallVia; relay?: RelayLink; seatOf?: string[] };
+/** One-to-one calls by the other person's address. */
+const legs = new Map<string, Leg>();
+type Group = { id: string; host: string; members: string[]; via?: CallVia; relay?: RelayLink; route?: CallRoute };
+const groups = new Map<string, Group>();
+
+const statusListeners = new Set<() => void>();
+const statuses = new Map<string, CallStatus>();
+
+function setStatus(key: string, next: Omit<CallStatus, "key" | "at">): void {
+  statuses.set(key, { key, at: Date.now(), ...next });
+  for (const fn of statusListeners) fn();
+}
+
+/** The status of the call with one person (their address) or one group (its id). */
+export function callStatus(key: string): CallStatus | null {
+  return statuses.get(key) ?? null;
+}
+
+export function callStatuses(): CallStatus[] {
+  return [...statuses.values()].sort((a, b) => b.at - a.at);
+}
+
+export function subscribeCallStatus(fn: () => void): () => void {
+  statusListeners.add(fn);
+  return () => statusListeners.delete(fn);
+}
+
+/** Forgets a finished call's status, when the person dismisses it. */
+export function clearCallStatus(key: string): void {
+  if (statuses.delete(key)) for (const fn of statusListeners) fn();
+}
+
+function inCallWithOther(peer: string): boolean {
+  for (const row of statuses.values()) {
+    if (row.key === peer) continue;
+    if (row.phase === "connected" || ((row.phase === "ringing" || row.phase === "connecting") && row.outgoing)) return true;
+  }
+  return false;
+}
+
+/** The containers a relayed call may use, in the order this phone asks them. */
+function relayHomes(): string[] {
+  return homeSeeds();
+}
+
+function sealedLine(packet: CallPacket): string {
+  const { prefer: _prefer, ...wire } = packet;
+  void _prefer;
+  return JSON.stringify(wire);
+}
 
 function attachCall(stream: Stream): void {
   callStreams.get(stream.peer)?.close();
   callStreams.set(stream.peer, stream);
+  // The call's jitter buffer plans from this round trip. Not at once: a stream the other phone opened is handed to
+  // the native reader only after this handler has answered, and a write before that would end it.
+  const first = setTimeout(() => stream.ping(), 300);
+  (first as unknown as { unref?: () => void }).unref?.();
+  const pinger = setInterval(() => (stream.closed ? clearInterval(pinger) : stream.ping()), 5000);
+  (pinger as unknown as { unref?: () => void }).unref?.(); // never keeps a test process alive
   stream.listen(
     (line) => {
       if (!line.startsWith("FT1 call ")) return;
       try {
         const packet = JSON.parse(line.slice(9)) as CallPacket;
-        // the stream is bound to one contact by its signed hello: a packet may not claim another sender
-        if (packet.from !== stream.peer) return;
+        if (packet.from !== stream.peer) {
+          // Only the host of a group this phone is in may pass on another member's packet.
+          const g = packet.group ? groups.get(packet.group) : undefined;
+          if (!g || g.host !== stream.peer || !g.members.includes(packet.from)) return;
+        }
+        if (packet.group && packet.kind === "offer" && packet.from === stream.peer) {
+          if (!legs.has(packet.from)) legs.set(packet.from, { peer: packet.from, route: "direct" });
+        } else if (!packet.group && packet.kind === "offer") {
+          legs.set(packet.from, { peer: packet.from, route: "direct" });
+        }
+        // a group host passes each member's packet on to the others (star, when there is no container)
+        const g = packet.group ? groups.get(packet.group) : undefined;
+        if (g && g.host === callSelf && !g.relay && packet.from === stream.peer && packet.to === "*") {
+          for (const member of g.members) {
+            if (member === callSelf || member === packet.from) continue;
+            callStreams.get(member)?.send(`FT1 call ${sealedLine(packet)}`);
+          }
+        }
         deliverCall(packet);
       } catch {
         // a line this phone cannot read
       }
     },
     () => {
+      clearInterval(pinger);
       if (callStreams.get(stream.peer) === stream) callStreams.delete(stream.peer);
     },
   );
 }
 
-/** Call packets go phone to phone over one stream per contact, opened on the first packet and kept for the call. */
+/** Opens the call stream to a contact, or throws with what the call screen should say. */
+async function openDirect(to: string): Promise<Stream> {
+  if (!bound) throw new TransportError("refused", "Open your account first.");
+  const open = callStreams.get(to);
+  if (open && !open.closed) return open;
+  const contact = entryFor(to);
+  const dest = cardFor(to)?.direct;
+  if (!contact) throw new TransportError("refused", "Calls go to contacts whose keys you both signed.");
+  if (!dest) throw new TransportError("refused", "That contact's phone has no direct address yet.");
+  const stream = await openStream(dest, signHello(bound.self.edSecret, bound.self.edPub, contact.edPub, "call"), to);
+  attachCall(stream);
+  return stream;
+}
+
+/** Packets on an existing direct stream. Audio before the stream is up is dropped, as on any live call. */
 async function sendCallDirect(packet: CallPacket): Promise<void> {
   if (!bound) return;
   const to = packet.to;
   const open = callStreams.get(to);
   if (open && !open.closed) {
-    open.send(`FT1 call ${JSON.stringify(packet)}`);
-    if (packet.kind === "hangup") open.close();
+    open.send(`FT1 call ${sealedLine(packet)}`);
+    if (packet.kind === "hangup" || packet.kind === "decline" || packet.kind === "busy") open.close();
     return;
   }
   if (packet.kind === "frame" || packet.kind === "hangup") {
     if (callOpening.has(to) && packet.kind !== "frame") callOpening.get(to)!.push(packet);
-    return; // audio before the stream is up is dropped, as on any live call
+    return;
   }
   const waiting = callOpening.get(to);
   if (waiting) {
@@ -1204,17 +1307,339 @@ async function sendCallDirect(packet: CallPacket): Promise<void> {
   }
   callOpening.set(to, [packet]);
   try {
-    const contact = entryFor(to);
-    const dest = cardFor(to)?.direct;
-    if (!contact || !dest) throw new TransportError("refused", "That contact's phone has no direct address yet.");
-    const stream = await openStream(dest, signHello(bound.self.edSecret, bound.self.edPub, contact.edPub, "call"), to);
-    attachCall(stream);
-    for (const item of callOpening.get(to) ?? []) stream.send(`FT1 call ${JSON.stringify(item)}`);
+    const stream = await openDirect(to);
+    for (const item of callOpening.get(to) ?? []) stream.send(`FT1 call ${sealedLine(item)}`);
   } catch (err) {
     tell(err instanceof Error ? `The call did not connect: ${err.message}` : "The call did not connect.");
   } finally {
     callOpening.delete(to);
   }
+}
+
+/** A sealed note carrying a call packet: straight to the phone when it answers, else to its containers' mailbox. */
+async function sendInvite(to: string, packet: CallPacket): Promise<void> {
+  if (!bound) throw new TransportError("refused", "Open your account first.");
+  const peer = peerFor(to);
+  if (!peer) throw new TransportError("refused", "That person's keys are not on this phone yet.");
+  const body = JSON.stringify({ type: "call", packet: JSON.parse(sealedLine(packet)) });
+  assertClear(body);
+  const out = await sendMailbox(bound.keys, peer, "n", body, sealer);
+  if (out.posted === 0) throw new TransportError("unreachable", out.error ?? "The invite did not reach that phone or a container.");
+}
+
+/** A call note out of the mailbox or the direct inbox: kept only from a signed contact who is who the packet says. */
+function takeInvite(item: Item): boolean {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(item.body);
+  } catch {
+    return false;
+  }
+  const body = raw as { type?: unknown; packet?: CallPacket };
+  if (!body || body.type !== "call" || !body.packet || typeof body.packet.from !== "string") return false;
+  const contact = entryFor(body.packet.from);
+  if (!contact || contact.edPub !== item.from) return true; // a call note, but not from the contact it names: dropped
+  const packet = body.packet;
+  if (packet.kind === "offer" && packet.via && !packet.group) legs.set(packet.from, { peer: packet.from, route: "relayed", via: packet.via, seatOf: packet.members });
+  deliverCall(packet);
+  return true;
+}
+
+function relayLine(seatOf: string[] | undefined, from: number, plain: string): void {
+  try {
+    const packet = JSON.parse(plain) as CallPacket;
+    // the room key proves the sender is in the call; the seat must belong to the person the packet names
+    if (!seatOf || seatOf[from] !== packet.from) return;
+    deliverCall(packet);
+  } catch {
+    // a line this phone cannot read
+  }
+}
+
+/** Opens a room on the first container that has a slot. Throws the last refusal when every one is full. */
+async function openRoom(seats: number, seatOf: () => string[] | undefined, onEnd: () => void): Promise<RelayLink> {
+  let last: unknown = new RelayRefused("refused", "There is no container to carry the call.");
+  for (const dest of relayHomes()) {
+    try {
+      const ticket = newTicket(dest, seats);
+      return await joinRelay(ticket, 0, (from, plain) => relayLine(seatOf(), from, plain), () => undefined, onEnd);
+    } catch (err) {
+      last = err;
+      if (err instanceof RelayRefused && err.reason === "too-many") break;
+    }
+  }
+  throw last;
+}
+
+function failWith(key: string, err: unknown, base: Omit<CallStatus, "key" | "at" | "phase">): void {
+  if (err instanceof RelayRefused && (err.reason === "full" || err.reason === "too-many")) {
+    setStatus(key, { ...base, phase: err.reason === "full" ? "full" : "too-many", message: err.message });
+    return;
+  }
+  setStatus(key, { ...base, phase: "failed", message: err instanceof Error ? err.message : "The call did not connect." });
+}
+
+async function placeOffer(packet: CallPacket): Promise<void> {
+  const to = packet.to;
+  const prefer = packet.prefer;
+  forgetSeen(to);
+  legs.get(to)?.relay?.close();
+  legs.delete(to);
+  setStatus(to, { phase: "connecting", outgoing: true });
+  const dest = cardFor(to)?.direct;
+  const homes = relayHomes();
+  if (prefer !== "relay" && dest) {
+    try {
+      const stream = await openDirect(to);
+      legs.set(to, { peer: to, route: "direct" });
+      stream.send(`FT1 call ${sealedLine(packet)}`);
+      setStatus(to, { phase: "ringing", route: "direct", outgoing: true });
+      return;
+    } catch (err) {
+      if (prefer === "direct" || homes.length === 0) {
+        failWith(to, err, { outgoing: true, route: "direct" });
+        return;
+      }
+    }
+  }
+  if (homes.length === 0 || prefer === "direct") {
+    setStatus(to, { phase: "no-direct", outgoing: true, message: "Their phone has no direct address yet, and you have no container to relay the call." });
+    return;
+  }
+  const seatOf = [callSelf, to];
+  let relay: RelayLink;
+  try {
+    relay = await openRoom(2, () => seatOf, () => {
+      if (legs.get(to)?.relay === relay) legs.delete(to);
+    });
+  } catch (err) {
+    failWith(to, err, { outgoing: true, route: "relayed" });
+    return;
+  }
+  legs.set(to, { peer: to, route: "relayed", relay, seatOf });
+  try {
+    await sendInvite(to, { ...packet, via: { ...relay.ticket, seat: 1 }, members: seatOf });
+    setStatus(to, { phase: "ringing", route: "relayed", outgoing: true });
+  } catch (err) {
+    relay.close();
+    legs.delete(to);
+    failWith(to, err, { outgoing: true, route: "relayed" });
+  }
+}
+
+/** Sends a packet for a relayed one-to-one call, joining the room first when this phone was invited to it. */
+async function sendRelayed(leg: Leg, packet: CallPacket): Promise<void> {
+  if (!leg.relay || leg.relay.closed) {
+    if (!leg.via) return;
+    try {
+      const seatOf = leg.seatOf;
+      leg.relay = await joinRelay(leg.via, leg.via.seat, (from, plain) => relayLine(seatOf, from, plain));
+    } catch (err) {
+      failWith(leg.peer, err, { outgoing: false, route: "relayed" });
+      return;
+    }
+  }
+  const seat = leg.seatOf?.indexOf(packet.to) ?? -1;
+  if (seat < 0) return;
+  leg.relay.send(seat, sealedLine(packet));
+  if (packet.kind === "hangup" || packet.kind === "decline" || packet.kind === "busy") {
+    leg.relay.close();
+    legs.delete(leg.peer);
+  }
+}
+
+// ---------------------------------------------------------------- groups
+
+/**
+ * Starts a group call with up to MAX_SEATS - 1 other people. `offers` holds one offer per person, each carrying the
+ * call key sealed for that person. Refuses an 11th person plainly, before anything is sent.
+ */
+export async function placeGroupCall(members: string[], offers: Record<string, CallPacket>, prefer?: "direct" | "relay"): Promise<string> {
+  const others = [...new Set(members)].filter((m) => m !== callSelf);
+  const id = bytesToHex(randomBytes(16));
+  if (others.length + 1 > MAX_SEATS) {
+    setStatus(id, { phase: "too-many", group: true, members: others.length + 1, outgoing: true, message: `${TOO_MANY} You picked ${others.length + 1} people, counting yourself.` });
+    throw new RelayRefused("too-many", TOO_MANY);
+  }
+  if (others.length < 2) throw new TransportError("refused", "A group call is three or more people. Call one person directly.");
+  const order = [callSelf, ...others];
+  const group: Group = { id, host: callSelf, members: order };
+  groups.set(id, group);
+  setStatus(id, { phase: "connecting", group: true, members: order.length, outgoing: true });
+  if (prefer !== "direct" && relayHomes().length > 0) {
+    try {
+      group.relay = await openRoom(order.length, () => order, () => undefined);
+      group.via = { ...group.relay.ticket, seat: 0 };
+      group.route = "relayed";
+    } catch (err) {
+      if (prefer === "relay" || !(err instanceof RelayRefused) || err.reason === "too-many") {
+        failWith(id, err, { group: true, members: order.length, outgoing: true, route: "relayed" });
+        return id;
+      }
+      // the container is full: carry the group through this phone instead
+    }
+  }
+  let reached = 0;
+  for (const [seat, member] of order.entries()) {
+    if (seat === 0) continue;
+    const offer: CallPacket = { ...offers[member]!, from: callSelf, to: member, group: id, members: order, ...(group.via ? { via: { ...group.via, seat } } : {}) };
+    try {
+      if (group.relay) await sendInvite(member, offer);
+      else (await openDirect(member)).send(`FT1 call ${sealedLine(offer)}`);
+      reached += 1;
+    } catch {
+      // someone who cannot be reached is simply not in the call; the others still are
+    }
+  }
+  group.route = group.relay ? "relayed" : "direct";
+  if (reached === 0) {
+    group.relay?.close();
+    setStatus(id, { phase: group.relay ? "failed" : "no-direct", group: true, members: order.length, outgoing: true, route: group.route, message: "Nobody in the group could be reached." });
+    return id;
+  }
+  setStatus(id, { phase: "ringing", group: true, members: order.length, outgoing: true, route: group.route, joined: 1 });
+  return id;
+}
+
+/** The members of a group call this phone is in, host first. */
+export function groupMembers(id: string): string[] {
+  return groups.get(id)?.members.slice() ?? [];
+}
+
+async function sendGroup(packet: CallPacket): Promise<void> {
+  const g = groups.get(packet.group ?? "");
+  if (!g) return;
+  if (g.via && (!g.relay || g.relay.closed)) {
+    try {
+      const members = g.members;
+      g.relay = await joinRelay(g.via, g.via.seat, (from, plain) => relayLine(members, from, plain));
+      g.route = "relayed";
+    } catch (err) {
+      failWith(g.id, err, { group: true, members: g.members.length, route: "relayed" });
+      return;
+    }
+  }
+  const line = sealedLine(packet);
+  if (g.relay) {
+    const seat = packet.to === "*" ? "*" : g.members.indexOf(packet.to);
+    if (seat === -1) return;
+    g.relay.send(seat, line);
+  } else if (g.host === callSelf) {
+    for (const member of g.members) {
+      if (member === callSelf || (packet.to !== "*" && packet.to !== member)) continue;
+      callStreams.get(member)?.send(`FT1 call ${line}`);
+    }
+  } else {
+    // a member without a container sends everything to the host, who passes it on
+    let stream = callStreams.get(g.host);
+    if (!stream || stream.closed) {
+      try {
+        stream = await openDirect(g.host);
+      } catch {
+        return;
+      }
+    }
+    stream.send(`FT1 call ${line}`);
+  }
+  const leaving = packet.kind === "hangup" || packet.kind === "decline";
+  if (leaving && (packet.to === "*" || g.host !== callSelf)) {
+    g.relay?.close();
+    groups.delete(g.id);
+    setStatus(g.id, { phase: packet.kind === "decline" ? "declined" : "ended", group: true, members: g.members.length, route: g.route });
+  }
+}
+
+/** What arrives for this phone's calls, from any path, after its sender has been checked. */
+function noteArrival(packet: CallPacket): boolean {
+  const g = packet.group ? groups.get(packet.group) : undefined;
+  if (packet.group) {
+    if (packet.kind === "offer" && !g && packet.to === callSelf && Array.isArray(packet.members)) {
+      if (packet.members.length > MAX_SEATS || packet.members[0] !== packet.from) return false;
+      groups.set(packet.group, { id: packet.group, host: packet.from, members: packet.members, via: packet.via, route: packet.via ? "relayed" : "direct" });
+      setStatus(packet.group, { phase: "ringing", group: true, members: packet.members.length, outgoing: false, route: packet.via ? "relayed" : "direct" });
+      return true;
+    }
+    if (!g || !g.members.includes(packet.from)) return false;
+    const row = statuses.get(g.id);
+    if (packet.kind === "answer") setStatus(g.id, { phase: "connected", group: true, members: g.members.length, route: g.route, outgoing: row?.outgoing, joined: (row?.joined ?? 1) + 1 });
+    if (packet.kind === "hangup" && packet.from === g.host) {
+      g.relay?.close();
+      groups.delete(g.id);
+      setStatus(g.id, { phase: "ended", group: true, members: g.members.length, route: g.route });
+    }
+    return true;
+  }
+  const leg = legs.get(packet.from);
+  const route = leg?.route;
+  if (packet.kind === "offer") {
+    if (inCallWithOther(packet.from)) {
+      // already on a call: say so, and do not ring
+      pushCall({ kind: "busy", from: callSelf, to: packet.from });
+      return false;
+    }
+    setStatus(packet.from, { phase: "ringing", route: packet.via ? "relayed" : (route ?? "direct"), outgoing: false });
+  }
+  if (packet.kind === "answer") setStatus(packet.from, { phase: "connected", route: route ?? "direct", outgoing: true });
+  const end = (phase: CallPhase) => {
+    leg?.relay?.close();
+    legs.delete(packet.from);
+    setStatus(packet.from, { phase, route, outgoing: statuses.get(packet.from)?.outgoing });
+  };
+  if (packet.kind === "decline") end("declined");
+  if (packet.kind === "busy") end("busy");
+  if (packet.kind === "hangup") end("ended");
+  return true;
+}
+
+/** Forgets which packets of an earlier call with this person (or group) were seen, so a new call starts clean. */
+function forgetSeen(key: string): void {
+  for (const seen of [...callSeen]) if (seen.startsWith(`${key}|`) && !seen.includes("|offer:")) callSeen.delete(seen);
+}
+
+/** Hands a checked packet to the call screen. Exactly-once per packet key within one call. */
+function deliverCall(packet: CallPacket) {
+  if (!packet?.kind || packet.from === callSelf) return;
+  const forGroup = packet.to === "*" && !!packet.group && !!groups.get(packet.group)?.members.includes(packet.from);
+  if (packet.to !== callSelf && !forGroup) return;
+  // An offer is one call: anything still remembered from an earlier call with the same person is forgotten.
+  if (packet.kind === "offer") forgetSeen(packet.group ?? packet.from);
+  const key = `${packet.group ?? packet.from}|${packetKey(packet)}${packet.kind === "offer" ? `:${packet.via?.ticket ?? JSON.stringify(packet.envelope ?? "").slice(0, 96)}` : ""}`;
+  if (callSeen.has(key)) return;
+  callSeen.add(key);
+  if (callSeen.size > 400) {
+    const first = callSeen.values().next().value;
+    if (first) callSeen.delete(first);
+  }
+  if (!noteArrival(packet)) return;
+  for (const listener of callListeners) listener(packet);
+}
+
+async function sendCall(packet: CallPacket): Promise<void> {
+  if (!bound) return;
+  if (packet.group) return sendGroup(packet);
+  if (packet.kind === "offer") return placeOffer(packet);
+  const leg = legs.get(packet.to);
+  if (packet.kind === "answer") setStatus(packet.to, { phase: "connected", route: leg?.route ?? "direct", outgoing: false });
+  if (packet.kind === "hangup" || packet.kind === "decline") {
+    setStatus(packet.to, { phase: packet.kind === "decline" ? "declined" : "ended", route: leg?.route, outgoing: statuses.get(packet.to)?.outgoing });
+  }
+  if (leg && leg.route === "relayed") return sendRelayed(leg, packet);
+  if (packet.kind === "hangup" || packet.kind === "decline" || packet.kind === "busy") legs.delete(packet.to);
+  return sendCallDirect(packet);
+}
+
+/** The measured round-trip time of the call with this person (or group), for the jitter buffer. 0 until measured. */
+export function callRtt(key: string): number {
+  const leg = legs.get(key);
+  const g = groups.get(key);
+  const stream = leg?.relay?.stream ?? g?.relay?.stream ?? callStreams.get(key) ?? (g ? callStreams.get(g.host) : undefined);
+  return stream?.rtt ?? 0;
+}
+
+/** Reads the mailbox now rather than at the next pulse, so a relayed call's invite rings sooner. */
+export async function pollCalls(): Promise<void> {
+  lastPump = 0;
+  await pump();
 }
 
 // -------------------------------------------------------------- files
@@ -1281,7 +1706,10 @@ async function pumpOnce(): Promise<void> {
   try {
     const got = await pullMailbox(bound.keys, sealer);
     lastPump = Date.now();
-    for (const item of got.items) (item.kind === "n" ? queues.notes : queues.drops).push(item);
+    for (const item of got.items) {
+      if (item.kind === "n" && takeInvite(item)) continue; // a call invite rings now; it is not a note
+      (item.kind === "n" ? queues.notes : queues.drops).push(item);
+    }
   } catch {
     lastPump = Date.now();
   } finally {

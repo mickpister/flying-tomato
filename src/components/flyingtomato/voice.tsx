@@ -1,18 +1,36 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { readCallStage, setCallStage, subscribeCallStage } from "@/lib/flyingtomato/callstage";
+import { ACTION_LABEL, DELAY_NOTE, describeCall, type CallAction } from "@/lib/flyingtomato/callstatus";
 import { bytesToHex, destroyMediaSession, hexToBytes, openAes, openHybrid, sealAes, sealHybrid, type MediaSession } from "@/lib/flyingtomato/crypto";
 import { sealBulb } from "@/lib/flyingtomato/pch";
 import { ingest, phoneCanSeed, stripe, takePacked, unpackFrames } from "@/lib/flyingtomato/swarm";
 import { postCall, subscribeCall, attachCallUplink, deliverRemote, type CallWire } from "@/lib/flyingtomato/callbus";
-import { joinCallRelay, pushCall, searchDirectory } from "@/lib/flyingtomato/directory";
+import {
+  callRtt,
+  callStatus,
+  callStatuses,
+  clearCallStatus,
+  joinCallRelay,
+  placeGroupCall,
+  pushCall,
+  searchDirectory,
+  subscribeCallStatus,
+  type CallPacket,
+} from "@/lib/flyingtomato/directory";
+import { JitterBuffer, type JitterStats } from "@/lib/flyingtomato/jitter";
 import { isLabAddress } from "@/lib/flyingtomato/mesh";
 import { openOpusLink, RING_AUDIO, type OpusLink, type RingMode } from "@/lib/flyingtomato/opus";
+import { MAX_SEATS } from "@/lib/flyingtomato/relay";
 import { publishStorm, pullStorm } from "@/lib/flyingtomato/directory";
 import { contributionKbps, bandwidthBulb, noteBytes, readVoice, remember, resetStorm, voiceBulb, voicePlan } from "@/lib/flyingtomato/storm";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
 import { Button, Card } from "./ui";
 
 type Packet = { seq: number; bytes: number; ok: boolean; remote: boolean };
+type Offer = Extract<CallWire, { kind: "offer" }>;
+
+/** One person this phone hears: their own jitter buffer and their own decoder (Opus keeps state per stream). */
+type Inbound = { buf: JitterBuffer<Uint8Array>; seq: number; decoder: OpusLink | null; opening: boolean; pcm: Int16Array; read: number };
 
 type Live = {
   ctx: AudioContext;
@@ -20,35 +38,36 @@ type Live = {
   proc: ScriptProcessorNode;
   session: MediaSession;
   uplink: OpusLink;
-  downlink: OpusLink;
   raf: number;
   stream?: MediaStream;
+  /** The other person's address, or the group's id. */
   remote: string;
+  group?: string;
   me: string;
+  mode: RingMode;
   pending: Int16Array;
-  inbound: Uint8Array[];
-  remotePcm: Int16Array;
-  remoteRead: number;
-  monitor: Int16Array;
-  monitorRead: number;
+  inbound: Map<string, Inbound>;
+  seenPayloads: Set<string>;
   heardRemote: boolean;
 };
 
+const ENDED = new Set(["declined", "busy", "full", "too-many", "failed", "no-direct", "ended"]);
+
 export function CallBanner({ onOpen }: { onOpen: () => void }) {
   const secrets = useFlyingTomato((s) => s.secrets);
-  const [offer, setOffer] = useState<Extract<CallWire, { kind: "offer" }> | null>(null);
+  const [offer, setOffer] = useState<Offer | null>(null);
   useEffect(() => {
     return subscribeCall((message) => {
       const me = secrets ? `${secrets.handle}@flyingtomato` : "";
       if (!me) return;
       if (message.kind === "offer" && message.to === me) setOffer(message);
-      if (message.kind === "hangup" && message.to === me) setOffer(null);
+      if ((message.kind === "hangup" || message.kind === "decline") && (message.to === me || message.from === me || (offer?.group && message.group === offer.group))) setOffer(null);
     });
-  }, [secrets]);
+  }, [secrets, offer]);
   useEffect(() => {
     if (!secrets) return;
     const me = `${secrets.handle}@flyingtomato`;
-    attachCallUplink((message) => pushCall(message));
+    attachCallUplink((message) => pushCall(message as CallPacket));
     const stop = joinCallRelay(secrets.edSecret, me, (packet) => deliverRemote(packet as CallWire));
     return () => {
       attachCallUplink(null);
@@ -56,9 +75,13 @@ export function CallBanner({ onOpen }: { onOpen: () => void }) {
     };
   }, [secrets]);
   if (!offer) return null;
+  const others = (offer.members?.length ?? 2) - 2;
   return (
     <div className="flex flex-wrap items-center gap-3 border-b border-line bg-raised px-4 py-3">
-      <p className="min-w-0 flex-1 text-sm text-fg">{offer.fromName} is calling.</p>
+      <p className="min-w-0 flex-1 text-sm text-fg">
+        {offer.fromName} is calling{others > 0 ? ` you and ${others} ${others === 1 ? "other" : "others"}` : ""}
+        {offer.via ? ", through a container" : ""}.
+      </p>
       <Button
         onClick={() => {
           sessionStorage.setItem("tomato.call.pickup", "1");
@@ -68,6 +91,14 @@ export function CallBanner({ onOpen }: { onOpen: () => void }) {
         Answer
       </Button>
     </div>
+  );
+}
+
+function useCallStatus(key: string) {
+  return useSyncExternalStore(
+    subscribeCallStatus,
+    () => (key ? callStatus(key) : null),
+    () => null,
   );
 }
 
@@ -82,15 +113,18 @@ export function Voice() {
   const circle = roster.length > 0 ? trusted.filter((peer) => roster.includes(peer.address)) : trusted;
   const peer = circle.find((item) => item.address === activePeer) ?? circle[0];
   const [running, setRunning] = useState(false);
-  const [source, setSource] = useState<"tone" | "mic">("tone");
   const [plan, setPlan] = useState(voicePlan);
   const mode: RingMode = plan.mode;
   const [packets, setPackets] = useState<Packet[]>([]);
-  const [wiped, setWiped] = useState(false);
   const [hearing, setHearing] = useState(false);
   const [who, setWho] = useState("");
   const [error, setError] = useState("");
-  const [offer, setOffer] = useState<Extract<CallWire, { kind: "offer" }> | null>(null);
+  const [offer, setOffer] = useState<Offer | null>(null);
+  const [picked, setPicked] = useState<string[]>([]);
+  const [statusKey, setStatusKey] = useState("");
+  const [lastGroup, setLastGroup] = useState<string[]>([]);
+  const [jitter, setJitter] = useState<JitterStats | null>(null);
+  const status = useCallStatus(statusKey);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveRef = useRef<Live | null>(null);
   const earlyFrames = useRef<Extract<CallWire, { kind: "frame" }>[]>([]);
@@ -122,23 +156,42 @@ export function Voice() {
     };
   }, [me, secrets]);
 
+  // A call that ends, is declined, finds them busy or the container full stops the audio and wipes the key.
+  useEffect(() => {
+    if (!status || !ENDED.has(status.phase)) return;
+    if (liveRef.current && liveRef.current.remote === status.key) {
+      stop(liveRef);
+      setRunning(false);
+      setHearing(false);
+      setCallStage("idle");
+    }
+  }, [status]);
+
   useEffect(() => {
     return subscribeCall((message) => {
       if (!me) return;
-      if (message.kind === "offer" && message.to === me) setOffer(message);
-      if (message.kind === "hangup" && (message.to === me || message.from === me)) {
-        stop(liveRef);
-        setRunning(false);
-        setCallStage("idle");
-        setWiped(true);
-        setOffer(null);
+      if (message.kind === "offer" && message.to === me) {
+        setOffer(message);
+        setStatusKey(message.group ?? message.from);
       }
       const live = liveRef.current;
-      if (message.kind === "frame" && message.to === me) {
-        if (live && message.from === live.remote) live.inbound.push(new TextEncoder().encode(`${message.nonce}|${message.ct}`));
-        else {
+      if ((message.kind === "hangup" || message.kind === "decline") && (message.to === me || message.from === me)) {
+        if (!message.group || message.from === me) {
+          setOffer((current) => (current && (current.from === message.from || current.from === message.to) ? null : current));
+          if (live && (live.remote === message.from || live.remote === message.to || live.remote === message.group)) {
+            stop(liveRef);
+            setRunning(false);
+            setCallStage("idle");
+            setHearing(false);
+          }
+        }
+      }
+      if (message.kind === "frame" && message.from !== me) {
+        const mine = live && (live.group ? message.group === live.group : message.to === me && message.from === live.remote);
+        if (mine && live) take(live, message);
+        else if (message.to === me || message.group) {
           earlyFrames.current.push(message);
-          if (earlyFrames.current.length > 12) earlyFrames.current.shift();
+          if (earlyFrames.current.length > 24) earlyFrames.current.shift();
         }
       }
     });
@@ -146,6 +199,14 @@ export function Voice() {
 
   useEffect(() => {
     const id = window.setInterval(() => {
+      const live = liveRef.current;
+      if (live) {
+        // the jitter buffer plans from the call's measured round trip
+        const rtt = callRtt(live.remote);
+        for (const row of live.inbound.values()) row.buf.setRtt(rtt);
+        const first = live.inbound.values().next().value as Inbound | undefined;
+        setJitter(first ? first.buf.stats() : null);
+      }
       let flag = "";
       try {
         flag = sessionStorage.getItem("tomato.call.hangup") || "";
@@ -154,27 +215,64 @@ export function Voice() {
         flag = "";
       }
       if (flag !== "1") return;
-      const live = liveRef.current;
-      if (live) postCall({ kind: "hangup", from: live.me, to: live.remote });
-      stop(liveRef);
-      setRunning(false);
-      setCallStage("idle");
-      setWiped(true);
-      setHearing(false);
+      hangUp();
     }, 300);
     return () => window.clearInterval(id);
   }, []);
 
-  function begin(kind: "tone" | "mic", remote: string, key: Uint8Array) {
+  /** Opens what arrived and queues each Opus frame in its sender's jitter buffer. */
+  function take(live: Live, message: Extract<CallWire, { kind: "frame" }>) {
+    const sender = live.group ? message.from : live.remote;
+    let row = live.inbound.get(sender);
+    if (!row) {
+      row = { buf: new JitterBuffer<Uint8Array>(RING_AUDIO[live.mode].packetMs, callRtt(live.remote)), seq: 0, decoder: null, opening: false, pcm: new Int16Array(0), read: 0 };
+      live.inbound.set(sender, row);
+    }
+    if (!row.decoder && !row.opening) {
+      row.opening = true;
+      const target = row;
+      void openOpusLink(live.mode).then((link) => {
+        if (liveRef.current === live) target.decoder = link;
+        else link.close();
+      });
+    }
+    const now = performance.now();
+    try {
+      let frames: Uint8Array[] = [];
+      if (message.nonce === "swarm") {
+        const payload = ingest(hexToBytes(message.ct));
+        if (!payload || payload.length < 13) return;
+        const id = bytesToHex(payload.subarray(0, 16));
+        if (live.seenPayloads.has(id)) return;
+        live.seenPayloads.add(id);
+        if (live.seenPayloads.size > 400) live.seenPayloads.delete(live.seenPayloads.values().next().value as string);
+        const opened = openAes(live.session.key, bytesToHex(payload.subarray(0, 12)), bytesToHex(payload.subarray(12)));
+        frames = unpackFrames(opened);
+      } else {
+        const raw = openAes(live.session.key, message.nonce, message.ct);
+        const packet = readVoice(raw);
+        if (packet.offer) remember(packet.offer);
+        noteBytes(raw.byteLength);
+        frames = [packet.opus];
+      }
+      for (const frame of frames) row.buf.push(row.seq++, frame, now);
+      if (!live.heardRemote) {
+        live.heardRemote = true;
+        setHearing(true);
+      }
+    } catch {
+      setPackets((list) => [...list.slice(-4), { seq: 0, bytes: 0, ok: false, remote: true }]);
+    }
+  }
+
+  function begin(kind: "tone" | "mic", remote: string, key: Uint8Array, group?: string) {
     setError("");
-    setWiped(false);
     setHearing(false);
     setPackets([]);
     void (async () => {
       try {
         stop(liveRef);
         const uplink = await openOpusLink(mode);
-        const downlink = await openOpusLink(mode);
         const ctx = new AudioContext({ sampleRate: 48_000 });
         const session: MediaSession = { key, seq: 0 };
         const proc = ctx.createScriptProcessor(2048, 1, 1);
@@ -213,24 +311,20 @@ export function Voice() {
           proc,
           session,
           uplink,
-          downlink,
           raf: 0,
           stream,
           remote,
+          group,
           me,
+          mode,
           pending: new Int16Array(0),
-          inbound: [],
-          remotePcm: new Int16Array(0),
-          remoteRead: 0,
-          monitor: new Int16Array(0),
-          monitorRead: 0,
+          inbound: new Map(),
+          seenPayloads: new Set(),
           heardRemote: false,
         };
         liveRef.current = live;
         for (const message of earlyFrames.current) {
-          if (message.to === me && message.from === remote) {
-            live.inbound.push(new TextEncoder().encode(`${message.nonce}|${message.ct}`));
-          }
+          if (group ? message.group === group : message.to === me && message.from === remote) take(live, message);
         }
         earlyFrames.current = [];
         let ticks = 0;
@@ -255,9 +349,7 @@ export function Voice() {
               const opus = current.uplink.encode(frame);
               const row = { id: current.me, kbps: contributionKbps() };
               remember(row);
-              const bulb = voiceBulb(opus, row);
-              noteBytes(bulb.byteLength);
-              const sealed = sealAes(current.session.key, bulb);
+              noteBytes(voiceBulb(opus, row).byteLength);
               const seq = current.session.seq;
               current.session.seq += 1;
               const packed = takePacked(current.remote, opus, ticks > 0 && ticks % 12 === 0);
@@ -273,7 +365,8 @@ export function Voice() {
                   postCall({
                     kind: "frame",
                     from: current.me,
-                    to: current.remote,
+                    to: current.group ? "*" : current.remote,
+                    ...(current.group ? { group: current.group } : {}),
                     seq,
                     nonce: "swarm",
                     ct: bytesToHex(cell),
@@ -288,9 +381,6 @@ export function Voice() {
                   });
                 }
               }
-              const opened = openAes(current.session.key, sealed.nonce, sealed.ct);
-              const heard = current.uplink.decode(readVoice(opened).opus);
-              current.monitor = concat(current.monitor, heard);
               ticks += 1;
               if (ticks % 4 === 0) {
                 setPackets((list) => [...list.slice(-4), { seq, bytes: opus.byteLength, ok: true, remote: false }]);
@@ -299,61 +389,34 @@ export function Voice() {
               setPackets((list) => [...list.slice(-4), { seq: current.session.seq, bytes: 0, ok: false, remote: false }]);
             }
           }
-          const waiting = current.inbound.splice(0);
-          for (const item of waiting) {
-            const text = new TextDecoder().decode(item);
-            if (text.startsWith("swarm|")) {
-              try {
-                const payload = ingest(hexToBytes(text.slice(6)));
-                if (!payload || payload.length < 13) continue;
-                const opened = openAes(current.session.key, bytesToHex(payload.subarray(0, 12)), bytesToHex(payload.subarray(12)));
-                for (const frame of unpackFrames(opened)) {
-                  const heard = current.downlink.decode(frame);
-                  current.remotePcm = concat(current.remotePcm, heard);
-                }
-                if (!current.heardRemote) {
-                  current.heardRemote = true;
-                  setHearing(true);
-                }
-              } catch {
-                setPackets((list) => [...list.slice(-4), { seq: 0, bytes: 0, ok: false, remote: true }]);
-              }
-              continue;
-            }
-            const split = text.indexOf("|");
-            if (split < 0) continue;
-            try {
-              const raw = openAes(current.session.key, text.slice(0, split), text.slice(split + 1));
-              const packet = readVoice(raw);
-              if (packet.offer) remember(packet.offer);
-              noteBytes(raw.byteLength);
-              const heard = current.downlink.decode(packet.opus);
-              current.remotePcm = concat(current.remotePcm, heard);
-              if (!current.heardRemote) {
-                current.heardRemote = true;
-                setHearing(true);
-              }
-              if (ticks % 4 === 0) {
-                setPackets((list) => [...list.slice(-4), { seq: 0, bytes: packet.opus.byteLength, ok: true, remote: true }]);
-              }
-            } catch {
-              setPackets((list) => [...list.slice(-4), { seq: 0, bytes: 0, ok: false, remote: true }]);
-            }
-          }
           const output = event.outputBuffer.getChannelData(0);
-          if (!current.heardRemote) {
-            output.fill(0);
-          } else {
-            const sourcePcm = current.remotePcm;
-            const read = current.remoteRead;
-            const floats = new Float32Array(sourcePcm.length - read);
-            for (let i = 0; i < floats.length; i++) floats[i] = (sourcePcm[read + i] ?? 0) / 0x8000;
-            const played = resample(floats, 48_000, current.ctx.sampleRate);
-            const count = Math.min(output.length, played.length);
-            for (let i = 0; i < output.length; i++) output[i] = i < count ? (played[i] ?? 0) : 0;
-            current.remoteRead += Math.round((count * 48_000) / current.ctx.sampleRate);
+          output.fill(0);
+          if (!current.heardRemote) return;
+          // Each person's audio comes out of their own jitter buffer, one frame per frame time; this phone mixes them.
+          const need = Math.round((output.length * 48_000) / current.ctx.sampleRate);
+          const mix = new Float32Array(need);
+          for (const row of current.inbound.values()) {
+            while (row.pcm.length - row.read < need) {
+              const item = row.buf.pop();
+              if (item === undefined) break; // still buffering
+              const silent = new Int16Array(row.decoder?.frameSamples ?? (48 * RING_AUDIO[current.mode].packetMs));
+              let heard: Int16Array = silent;
+              if (item !== null && row.decoder) {
+                try {
+                  heard = row.decoder.decode(item);
+                } catch {
+                  heard = silent;
+                }
+              }
+              row.pcm = concat(row.pcm.slice(row.read), heard);
+              row.read = 0;
+            }
+            const have = Math.min(need, row.pcm.length - row.read);
+            for (let i = 0; i < have; i++) mix[i] = (mix[i] ?? 0) + (row.pcm[row.read + i] ?? 0) / 0x8000;
+            row.read += have;
           }
-          compact(current);
+          const played = resample(mix, 48_000, current.ctx.sampleRate);
+          for (let i = 0; i < output.length; i++) output[i] = Math.max(-1, Math.min(1, played[i] ?? 0));
         };
         const bins = new Uint8Array(analyser.frequencyBinCount);
         const draw = () => {
@@ -373,9 +436,8 @@ export function Voice() {
           if (liveRef.current) liveRef.current.raf = requestAnimationFrame(draw);
         };
         live.raf = requestAnimationFrame(draw);
-        setSource(kind);
         setRunning(true);
-        setCallStage("full", peer?.name || "Call");
+        setCallStage("full", group ? "Group call" : peer?.name || "Call");
       } catch (err) {
         setError(err instanceof Error ? err.message : "The call did not start.");
         setRunning(false);
@@ -384,21 +446,51 @@ export function Voice() {
     })();
   }
 
-  function placeCall(kind: "tone" | "mic") {
-    if (!secrets || !peer) {
+  function hangUp() {
+    const live = liveRef.current;
+    if (live) {
+      if (live.group) postCall({ kind: "hangup", from: live.me, to: "*", group: live.group });
+      else postCall({ kind: "hangup", from: live.me, to: live.remote });
+    }
+    stop(liveRef);
+    setRunning(false);
+    setCallStage("idle");
+    setHearing(false);
+  }
+
+  function placeCall(kind: "tone" | "mic", prefer?: "direct" | "relay", to = peer) {
+    if (!secrets || !to) {
       setError("Select a person first.");
       return;
     }
     const key = crypto.getRandomValues(new Uint8Array(32));
-    const envelope = sealHybrid(bytesToHex(key), peer.xPub, peer.kemPub);
-    postCall({
-      kind: "offer",
-      from: me,
-      to: peer.address,
-      fromName: secrets.displayName,
-      envelope,
-    });
-    begin(kind, peer.address, key);
+    const envelope = sealHybrid(bytesToHex(key), to.xPub, to.kemPub);
+    setStatusKey(to.address);
+    postCall({ kind: "offer", from: me, to: to.address, fromName: secrets.displayName, envelope, ...(prefer ? { prefer } : {}) });
+    begin(kind, to.address, key);
+  }
+
+  function placeGroup(addresses: string[], prefer?: "direct" | "relay") {
+    if (!secrets) return;
+    const people = addresses.map((address) => trusted.find((item) => item.address === address)).filter((item): item is NonNullable<typeof item> => !!item);
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    const offers: Record<string, CallPacket> = {};
+    for (const person of people) {
+      offers[person.address] = { kind: "offer", from: me, to: person.address, fromName: secrets.displayName, envelope: sealHybrid(bytesToHex(key), person.xPub, person.kemPub) };
+    }
+    setLastGroup(addresses);
+    setError("");
+    void placeGroupCall(addresses, offers, prefer)
+      .then((id) => {
+        setStatusKey(id);
+        if (!ENDED.has(callStatus(id)?.phase ?? "")) begin("mic", id, key, id);
+      })
+      .catch((err) => {
+        // an 11th person is refused with a status of its own; anything else is said here
+        const latest = callStatuses()[0];
+        if ((err as { reason?: string }).reason === "too-many" && latest) setStatusKey(latest.key);
+        else setError(err instanceof Error ? err.message : "The group call did not start.");
+      });
   }
 
   function answer(kind: "tone" | "mic") {
@@ -406,12 +498,47 @@ export function Voice() {
     try {
       const opened = openHybrid(offer.envelope, secrets.xSecret, secrets.kemSecret);
       const key = hexToBytes(opened);
-      postCall({ kind: "answer", from: me, to: offer.from });
+      if (offer.group) {
+        postCall({ kind: "answer", from: me, to: "*", group: offer.group });
+        setStatusKey(offer.group);
+        begin(kind, offer.group, key, offer.group);
+      } else {
+        postCall({ kind: "answer", from: me, to: offer.from });
+        setStatusKey(offer.from);
+        begin(kind, offer.from, key);
+      }
       setOffer(null);
-      begin(kind, offer.from, key);
     } catch (err) {
       setError(err instanceof Error ? err.message : "The call key did not open.");
     }
+  }
+
+  function decline() {
+    if (!offer) return;
+    if (offer.group) postCall({ kind: "decline", from: me, to: "*", group: offer.group });
+    else postCall({ kind: "decline", from: me, to: offer.from });
+    setOffer(null);
+  }
+
+  function act(action: CallAction) {
+    if (!status) return;
+    if (action === "hangup") {
+      if (offer && !running) decline();
+      else hangUp();
+      return;
+    }
+    if (action === "dismiss") {
+      clearCallStatus(status.key);
+      setStatusKey("");
+      return;
+    }
+    const prefer = action === "try-direct" ? "direct" : action === "try-relay" ? "relay" : undefined;
+    if (status.group) {
+      placeGroup(lastGroup, prefer);
+      return;
+    }
+    const target = trusted.find((item) => item.address === status.key);
+    placeCall("mic", prefer, target);
   }
 
   useEffect(() => {
@@ -419,6 +546,9 @@ export function Voice() {
     sessionStorage.removeItem("tomato.call.pickup");
     answer("mic");
   }, [offer]);
+
+  const shown = status ? describeCall(status) : null;
+  const toggle = (address: string) => setPicked((list) => (list.includes(address) ? list.filter((item) => item !== address) : [...list, address]));
 
   return (
     <div className="grid gap-4">
@@ -428,19 +558,36 @@ export function Voice() {
       </div>
       {offer ? (
         <Card>
-          <p className="text-sm text-fg">{offer.fromName} is calling.</p>
+          <p className="text-sm text-fg">
+            {offer.fromName} is calling{offer.group ? `, a group call with ${(offer.members?.length ?? 2) - 1} others` : ""}
+            {offer.via ? ", through a container" : ""}.
+          </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <Button onClick={() => answer("mic")}>Pick up</Button>
-            <Button
-              variant="danger"
-              onClick={() => {
-                postCall({ kind: "hangup", from: me, to: offer.from });
-                setOffer(null);
-              }}
-            >
-              Hang up
+            <Button variant="danger" onClick={decline}>
+              Decline
             </Button>
           </div>
+        </Card>
+      ) : null}
+      {shown && status ? (
+        <Card>
+          <p className="text-base text-fg">{shown.title}</p>
+          <p className="mt-1 text-sm text-muted">{shown.detail}</p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {shown.actions.map((action) => (
+              <Button key={action} variant={action === "hangup" ? "danger" : action === "dismiss" ? "quiet" : "primary"} onClick={() => act(action)}>
+                {ACTION_LABEL[action]}
+              </Button>
+            ))}
+          </div>
+          {status.phase === "connected" && jitter ? (
+            <p className="mt-2 text-sm text-muted">
+              Holding {jitter.targetMs} ms of audio
+              {jitter.rttMs ? ` for a ${jitter.rttMs} ms round trip` : ""}
+              {jitter.concealed ? `, ${jitter.concealed} lost ${jitter.concealed === 1 ? "frame" : "frames"} covered` : ""}.
+            </p>
+          ) : null}
         </Card>
       ) : null}
       <Card>
@@ -511,19 +658,7 @@ export function Voice() {
           <Button disabled={running || !peer} onClick={() => placeCall("mic")}>
             Call
           </Button>
-          <Button
-            variant="danger"
-            disabled={!running}
-            onClick={() => {
-              const live = liveRef.current;
-              if (live) postCall({ kind: "hangup", from: live.me, to: live.remote });
-              stop(liveRef);
-              setRunning(false);
-              setCallStage("idle");
-              setWiped(true);
-              setHearing(false);
-            }}
-          >
+          <Button variant="danger" disabled={!running} onClick={hangUp}>
             Hang up
           </Button>
         </div>
@@ -532,9 +667,33 @@ export function Voice() {
           {plan.people} {plan.people === 1 ? "phone is" : "phones are"} contributing {plan.kbps} kbps on this network, separate from I2P. This call uses {RING_AUDIO[mode].label}.
         </p>
         {hearing ? <p className="mt-3 text-sm text-fg">Receiving their Opus packets.</p> : null}
-        {running && !hearing ? <p className="mt-3 text-sm text-muted">Calling. You hear them when they pick up.</p> : null}
-        {wiped ? <p className="mt-3 text-sm text-muted">The call key was wiped.</p> : null}
+        {packets.some((item) => !item.ok) ? <p className="mt-1 text-sm text-muted">Some audio could not be opened and was skipped.</p> : null}
+        <p className="mt-3 text-sm text-muted">{DELAY_NOTE}</p>
       </Card>
+      {circle.length >= 2 ? (
+        <Card>
+          <span className="mb-1.5 block text-xs font-medium tracking-wide text-muted uppercase">Group call</span>
+          <p className="text-sm text-muted">
+            Up to {MAX_SEATS} people, you included. Audio is sealed end to end and forwarded, never mixed by a server: through your container when you have one, otherwise through your phone, which needs a strong upload.
+          </p>
+          <ul className="mt-2 grid gap-1">
+            {circle.map((item) => (
+              <li key={item.address}>
+                <label className="flex items-center gap-2 text-sm text-fg">
+                  <input type="checkbox" checked={picked.includes(item.address)} onChange={() => toggle(item.address)} />
+                  {item.name}
+                </label>
+              </li>
+            ))}
+          </ul>
+          {picked.length + 1 > MAX_SEATS ? <p className="mt-2 text-sm text-clay">That is {picked.length + 1} people with you. A group call holds up to {MAX_SEATS}.</p> : null}
+          <div className="mt-3">
+            <Button disabled={running || picked.length < 2} onClick={() => placeGroup(picked)}>
+              Group call ({picked.length + 1})
+            </Button>
+          </div>
+        </Card>
+      ) : null}
       <canvas ref={canvasRef} width={640} height={96} className="h-24 w-full rounded-2xl border border-line bg-surface text-clove" />
     </div>
   );
@@ -595,17 +754,6 @@ export function CallDock() {
   );
 }
 
-function compact(live: Live) {
-  if (live.monitorRead > 48000) {
-    live.monitor = live.monitor.slice(live.monitorRead);
-    live.monitorRead = 0;
-  }
-  if (live.remoteRead > 48000) {
-    live.remotePcm = live.remotePcm.slice(live.remoteRead);
-    live.remoteRead = 0;
-  }
-}
-
 function resample(input: Float32Array, from: number, to: number): Float32Array {
   if (from === to || input.length === 0) return input;
   const length = Math.max(1, Math.round((input.length * to) / from));
@@ -640,7 +788,7 @@ function stop(liveRef: { current: Live | null }) {
   live.stream?.getTracks().forEach((track) => track.stop());
   void live.ctx.close();
   live.uplink.close();
-  live.downlink.close();
+  for (const row of live.inbound.values()) row.decoder?.close();
   destroyMediaSession(live.session);
   liveRef.current = null;
 }

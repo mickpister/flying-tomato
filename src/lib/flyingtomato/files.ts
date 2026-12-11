@@ -10,6 +10,7 @@
  *             the path's own speed sets the pace, and the throughput is reported to the screen.
  */
 import { gcm } from "@noble/ciphers/aes.js";
+import { noteRtt, noteThroughput } from "./bandwidth.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 import { isHex } from "./contract.mjs";
@@ -141,6 +142,9 @@ export async function serve(stream: Stream, id: string, peerEd: string): Promise
       over = true;
       clearInterval(timer);
       Object.assign(row, { state: ok ? "done" : "failed", error });
+      // a whole file sent is a measurement of this phone's upload (bandwidth.ts picks the router's class from it)
+      if (ok) noteThroughput("up", row.bytesPerSecond, ct.length);
+      if (srtt) noteRtt(srtt);
       stream.close();
       resolve(ok);
     };
@@ -203,6 +207,7 @@ export function receive(stream: Stream, ref: FileRef): Promise<boolean> {
       if (over) return;
       over = true;
       Object.assign(row, { state: ok ? "done" : "failed", error });
+      if (ok) noteThroughput("down", row.bytesPerSecond, ref.size);
       stream.close();
       resolve(ok);
     };
