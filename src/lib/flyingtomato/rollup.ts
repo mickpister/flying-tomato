@@ -60,6 +60,7 @@ export type Found = { card: Card; listed: boolean; online: boolean; ageMs: numbe
 export type Summary = { edPub: string; handle: string; displayName: string; ageMs: number; online: boolean };
 
 const ROLL_KEY = "flyingtomato.roll.v1";
+const LISTED_KEY = "flyingtomato.listedrecords.v1";
 const CARDS_KEY = "flyingtomato.cards.v1";
 
 // ---------------------------------------------------------------- tokens
@@ -261,6 +262,24 @@ export function openRecord(rec: unknown, nodePub: string, expect: Expect = {}): 
   }
 }
 
+// ------------------------------------------- listed records this phone has seen
+
+export type SeenRecord = { rec: Record<string, unknown>; nodePub: string; at: number };
+
+/** Listed records only, exactly as a container gave them, so a contact can check them the same way. Private records are never kept. */
+export function listedRecords(): SeenRecord[] {
+  return keepRead<SeenRecord[]>(LISTED_KEY, [], (v): v is SeenRecord[] => Array.isArray(v)).filter((row) => isRecord(row?.rec) && row.rec.listed === true && isHex(row.nodePub, 32));
+}
+
+function keepIfListed<T extends { listed: boolean } | null>(rec: unknown, nodePub: string, opened: T): T {
+  if (!opened || !opened.listed || !isRecord(rec) || rec.listed !== true) return opened;
+  const { online: _o, ageMs: _a, ...plain } = rec as Record<string, unknown>;
+  const rows = listedRecords().filter((row) => row.rec.edPub !== plain.edPub);
+  rows.push({ rec: plain, nodePub, at: Date.now() });
+  keepWrite(LISTED_KEY, rows.slice(-200));
+  return opened;
+}
+
 const PHONE_LIKE = /^[\d\s()+.-]{10,}$/;
 const HANDLE_LIKE = /^@?[a-z][a-z0-9-]{2,20}$/i;
 
@@ -294,7 +313,7 @@ export async function find(text: string, options: { max?: number } = {}): Promis
           const nodePub = await nodePubOf(dest);
           const expect: Expect = kind === "p" ? { tp: t.token, seal: { key: t.sealKey, which: "sealP" } } : { th: t.token, handle: normHandle(q), seal: { key: t.sealKey, which: "sealH" } };
           reached += 1;
-          take((reply.records ?? []).map((rec) => openRecord(rec, nodePub, expect)).filter((x): x is NonNullable<typeof x> => x !== null), true);
+          take((reply.records ?? []).map((rec) => keepIfListed(rec, nodePub, openRecord(rec, nodePub, expect))).filter((x): x is NonNullable<typeof x> => x !== null), true);
         }),
       )
     : Promise.resolve([]);
@@ -309,7 +328,7 @@ export async function find(text: string, options: { max?: number } = {}): Promis
           const resolved = await Promise.allSettled(
             (roster.people ?? []).slice(0, options.max ?? 8).map(async (person) => {
               const reply = (await ask(dest, "POST", "/v1/discover", { mode: "find", ed: person.edPub })) as { records?: unknown[] };
-              return (reply.records ?? []).map((rec) => openRecord(rec, nodePub)).filter((x): x is NonNullable<typeof x> => x !== null);
+              return (reply.records ?? []).map((rec) => keepIfListed(rec, nodePub, openRecord(rec, nodePub))).filter((x): x is NonNullable<typeof x> => x !== null);
             }),
           );
           for (const row of resolved) if (row.status === "fulfilled") take(row.value, false);

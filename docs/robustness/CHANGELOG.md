@@ -105,3 +105,14 @@ Covers the branch up to phone `74d8300` and container `5c73ec0`.
 | Tests | `tests/resilience.test.mjs` (restore on a fresh install, screen lock, old box migration), `tests/offload.test.mjs`. |
 
 Verified: phone 51 pass; container 23 pass; JUnit 11 pass; API-26 compile shows only the expected guarded sites.
+
+## Finding people through contacts (items 40, 42, 43)
+
+| Area | Change |
+|---|---|
+| `gossip.ts` (new), `direct.ts` | New FT1 verb `ask` (additive; the native side passes any FT1 verb to the page). A mutual keyring contact may look up a blinded handle or number token. The answer holds only the person's own freshly signed card when they are listed, and listed container records kept whole, which the asker checks itself. One signed hop further, held for two minutes. Opt-in on every phone that answers. |
+| `rollup.ts` | Listed records seen in a search are kept (200 at most, private records never). |
+| `directory.ts` | Search falls back to contacts when containers find nothing. |
+| People screen | "Contacts help" switch with plain wording for both states. |
+| `seeds.ts` | `BOOTSTRAP_SEEDS` still empty: the owner supplies community destinations; a test checks each one parses. |
+| Tests | `tests/gossip.test.mjs` (4): contact of a contact by number and by name with no container, private never passed on, non-contact refused, switch off answers nothing, a bent record refused. |

@@ -5,6 +5,7 @@ import { DISCOVERY } from "@/lib/flyingtomato/contract.mjs";
 import { cardFor } from "@/lib/flyingtomato/rollup";
 import { onlineRoster, type Summary } from "@/lib/flyingtomato/rollup";
 import { isOnline, isPrivate, readAnnouncements, readBlocked, setBlocked, setPrivate, subscribePresence } from "@/lib/flyingtomato/presence";
+import { gossipEnabled, setGossipEnabled } from "@/lib/flyingtomato/gossip";
 import { formatPhone, readBook } from "@/lib/flyingtomato/phonebook";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
 
@@ -105,6 +106,7 @@ export function PeopleSearch() {
   const setRoster = useFlyingTomato((s) => s.setRoster);
   const pulse = useFlyingTomato((s) => s.pulse);
   const [hidden, setHidden] = useState(() => isPrivate());
+  const [helping, setHelping] = useState(() => gossipEnabled());
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<PresenceHit[]>([]);
   const [looking, setLooking] = useState(false);
@@ -289,6 +291,19 @@ export function PeopleSearch() {
           }}
         >
           {hidden ? "Private: only your exact @name or number finds you" : "Listed: everyone online can see you"}
+        </button>
+        <button
+          type="button"
+          className="min-h-10 rounded-full bg-raised px-4 text-sm text-fg"
+          onClick={() => {
+            const next = !helping;
+            setHelping(next);
+            setGossipEnabled(next);
+          }}
+        >
+          {helping
+            ? "Contacts help: your signed contacts can look people up through you, and you through them"
+            : "Contacts help is off: only containers find people"}
         </button>
         <button
           type="button"

@@ -10,9 +10,9 @@
     "Commit and push after each verified batch; keep ANCHOR.json, CHANGELOG.md and WORKPLAN.json identical in both repos."
   ],
   "counts": {
-    "done": 94,
-    "partial": 8,
-    "open": 48
+    "done": 96,
+    "partial": 9,
+    "open": 45
   },
   "items": [
     {
@@ -298,28 +298,31 @@
       "id": 40,
       "area": "C. Zero-knowledge discovery",
       "title": "BOOTSTRAP_SEEDS filled with community container destinations",
-      "status": "open",
-      "acceptance": "owner supplies destinations; seeds.ts lists them; test that they parse"
+      "status": "partial",
+      "acceptance": "Owner action: put each community container's destination (on the container: docker compose exec node cat /data/destination.txt) into BOOTSTRAP_SEEDS in src/lib/flyingtomato/seeds.ts, then run npm run test:ft; tests/governance.test.mjs 'every bootstrap container destination parses' checks each one. Until then the phone works without them (direct reach, contacts help, the person's own container)."
     },
     {
       "id": 41,
       "area": "C. Zero-knowledge discovery",
       "title": "Federation between containers (gossip of listed records) so disjoint containers see each other",
       "status": "open",
-      "acceptance": "new mode inside /v1/discover; records verified on import; test with two containers"
+      "acceptance": "new mode inside /v1/discover; records verified on import; test with two containers",
+      "owner": "network"
     },
     {
       "id": 42,
       "area": "C. Zero-knowledge discovery",
       "title": "Phone-to-phone discovery without containers: signed card gossip between contacts (opt-in)",
-      "status": "open",
+      "status": "done",
+      "evidence": "src/lib/flyingtomato/gossip.ts: FT1 ask (direct.ts answerLine verb 'ask'), opt-in 'Contacts help' switch on the People screen, answered only for a mutual keyring contact, with the person's own freshly signed card (only if listed) or listed container records kept whole (rollup.listedRecords); private records are never kept, so never forwarded. tests/gossip.test.mjs (4 tests).",
       "acceptance": "FT1 card lines forward listed cards of mutual contacts; private cards never forwarded"
     },
     {
       "id": 43,
       "area": "C. Zero-knowledge discovery",
       "title": "Exact lookup by number works with no container when the number's owner is a contact of a contact",
-      "status": "open",
+      "status": "done",
+      "evidence": "gossip.ts forwards one hop (hops 1 to 0) signed by the relaying phone, holds the answer 2 minutes; directory.searchDirectory falls back to it when containers find nothing. tests/gossip.test.mjs 'a number is found through a contact of a contact, with no container, and the card checks' and 'a private person is never passed on...'.",
       "acceptance": "design + test over gossip; never reveals private records"
     },
     {
@@ -516,7 +519,8 @@
       "area": "E. Phone to phone over garlic routing",
       "title": "Bandwidth class picked from measured link instead of fixed bandwidth=L",
       "status": "open",
-      "acceptance": "I2pNode measures; writes bandwidth=L/O/P; shown on Node screen"
+      "acceptance": "I2pNode measures; writes bandwidth=L/O/P; shown on Node screen",
+      "owner": "voice"
     },
     {
       "id": 72,
@@ -642,7 +646,8 @@
       "area": "F. Messages, files, calls and their screens",
       "title": "Partial file resume after a dropped stream (keep received chunks)",
       "status": "open",
-      "acceptance": "receive() persists chunks to blobstore; refetch asks from the first missing chunk"
+      "acceptance": "receive() persists chunks to blobstore; refetch asks from the first missing chunk",
+      "owner": "voice"
     },
     {
       "id": 90,
@@ -677,14 +682,16 @@
       "area": "F. Messages, files, calls and their screens",
       "title": "Call screen states: connecting, ringing, no direct address, declined",
       "status": "open",
-      "acceptance": "voice.tsx shows sendCallDirect errors and stream state; test with fake bridge"
+      "acceptance": "voice.tsx shows sendCallDirect errors and stream state; test with fake bridge",
+      "owner": "voice"
     },
     {
       "id": 95,
       "area": "F. Messages, files, calls and their screens",
       "title": "Call audio jitter buffer and frame pacing over I2P latency",
       "status": "open",
-      "acceptance": "measured on two real routers; buffer sized from RTT"
+      "acceptance": "measured on two real routers; buffer sized from RTT",
+      "owner": "voice"
     },
     {
       "id": 96,
@@ -761,35 +768,40 @@
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "RSAC: owner capability tokens signed by the phone's ed25519 key, accepted beside the admin token",
       "status": "open",
-      "acceptance": "lines.capability in contract.mjs; assertAdmin accepts; scope, expiry, nonce replay; tests"
+      "acceptance": "lines.capability in contract.mjs; assertAdmin accepts; scope, expiry, nonce replay; tests",
+      "owner": "rsac"
     },
     {
       "id": 107,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Remote augmentation over DINS: change swarm size, add dins:// names, through RSAC only",
       "status": "open",
-      "acceptance": "existing admin routes accept capability; Node screen drives them; tests"
+      "acceptance": "existing admin routes accept capability; Node screen drives them; tests",
+      "owner": "rsac"
     },
     {
       "id": 108,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Mirror cross-check: seed list carries content id; mirror manifest (hash, size) compares two containers",
       "status": "open",
-      "acceptance": "read mirror.mjs; /v1/seed/list adds id; /v1/seed/mirror manifest mode; test two data dirs"
+      "acceptance": "read mirror.mjs; /v1/seed/list adds id; /v1/seed/mirror manifest mode; test two data dirs",
+      "owner": "rsac"
     },
     {
       "id": 109,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Container portability: export and import of the container's data dir, verified by manifest",
       "status": "open",
-      "acceptance": "documented CLI export/import; manifest equal after move"
+      "acceptance": "documented CLI export/import; manifest equal after move",
+      "owner": "rsac"
     },
     {
       "id": 110,
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Seeder leeches free: seeding phone/container credited, no network charge",
       "status": "open",
-      "acceptance": "design note: contribution score from served bytes; enforced where a charge exists; tests"
+      "acceptance": "design note: contribution score from served bytes; enforced where a charge exists; tests",
+      "owner": "network"
     },
     {
       "id": 111,
@@ -817,7 +829,8 @@
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "Container registration record of usernames only when the operator opts in",
       "status": "open",
-      "acceptance": "flag in container config; default off; records are blinded tokens"
+      "acceptance": "flag in container config; default off; records are blinded tokens",
+      "owner": "names"
     },
     {
       "id": 115,
@@ -1009,7 +1022,8 @@
       "area": "G. Optional container: persistence, seeding, remote control",
       "title": "dins:// names resolved from the phone through its contacts' or its own container, cached with expiry",
       "status": "open",
-      "acceptance": "resolver in transport.ts over GET /v1/dins/:name; cache bounded; test"
+      "acceptance": "resolver in transport.ts over GET /v1/dins/:name; cache bounded; test",
+      "owner": "names"
     },
     {
       "id": 142,

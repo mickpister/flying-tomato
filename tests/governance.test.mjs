@@ -61,7 +61,7 @@ test("one command runs every phone check", () => {
 
 // Modules added by the robustness work. None may open a connection of its own: the only way off the phone is
 // transport.ts, direct.ts and stream.ts through the I2P bridge.
-export const NEW_MODULES = ["backup.ts", "pchsign.ts", "offload.ts", "discovery.worker.ts"];
+export const NEW_MODULES = ["backup.ts", "pchsign.ts", "offload.ts", "discovery.worker.ts", "gossip.ts"];
 
 test("modules added by the robustness work open no connection and name no clearnet address", () => {
   for (const f of NEW_MODULES) {
@@ -75,4 +75,13 @@ test("the README covers build, checks, direct reach and the optional container",
   for (const words of ["## Build", "npm run build:android", "assemblePhoneDebug", "## Phone to phone, container optional", "## Checks", "npm run check", "testPhoneDebugUnitTest"]) assert.ok(readme.includes(words), `README lacks ${words}`);
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
   assert.ok(pkg.scripts["build:android"] && pkg.scripts.check);
+});
+
+test("every bootstrap container destination parses as an I2P destination", async () => {
+  const seeds = await import("../src/lib/flyingtomato/seeds.ts");
+  for (const dest of seeds.BOOTSTRAP_SEEDS) {
+    assert.ok(seeds.destOk(dest), `not a destination: ${dest.slice(0, 20)}`);
+    const bytes = Buffer.from(dest.replace(/-/g, "+").replace(/~/g, "/"), "base64");
+    assert.ok(bytes.length >= 387, "a destination is at least 387 bytes");
+  }
 });
