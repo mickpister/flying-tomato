@@ -15,7 +15,7 @@ export {
   stripe,
   takePacked,
   unpackFrames,
-} from "../../../flying-tomato-node/swarm.mjs";
+} from "./swarmcore.mjs";
 
 type Battery = { charging: boolean };
 

@@ -1,0 +1,99 @@
+{
+  "anchorVersion": 1,
+  "purpose": "Context anchor for the robustness overhaul. Read this first when resuming. Mirrored byte-for-byte in both repositories.",
+  "branch": "claude/vibrant-keller-7cwx0h",
+  "repos": {
+    "phone": "mickpister/flying-tomato",
+    "node": "mickpister/flying-tomato-node"
+  },
+  "invariants": [
+    "ROUTES, VERSION and every protocol constant in protocol.mjs stay byte-identical. The phone keeps an identical copy and a test proves it.",
+    "PCH_NET, the 512-byte cell layout, garlic layer format, zkroll lengths (commitment 141 bytes, proof 65 bytes) and the leak filters are never loosened.",
+    "Changes are additive and cohesive. Nothing in the logical model is removed or truncated. Superseded paths are kept behind a closed switch, not deleted.",
+    "Zero IP leaks: no code path may open a connection to an IP or a hostname other than the local I2P SAM port. Peer addresses and destinations are never logged.",
+    "Zero knowledge: the container only ever sees public keys, blinded tokens, commitments and proofs. Phone number, handle secret and recovery phrase never leave the phone.",
+    "Listed users appear in discovery and presence. Private users are reachable only by exact @handle or exact phone token.",
+    "Both repositories must agree on every wire detail. New shared rules live in contract.mjs, which is copied byte-identically to both repos and checked by a test."
+  ],
+  "decisions": [
+    {
+      "id": "D1",
+      "text": "ROUTES left unchanged. New behaviour is carried in existing routes and in message bodies only.",
+      "by": "standing instruction"
+    },
+    {
+      "id": "D2",
+      "text": "Clearnet Nostr relay code is kept in directory.ts but closed behind legacyClearnet() which returns false. No UI toggle.",
+      "by": "zero-leak rule"
+    },
+    {
+      "id": "D3",
+      "text": "Features not yet ported to the container (forum, market, live, lines, book, storm, calls) report 'needs a container over I2P' instead of falling back to clearnet.",
+      "by": "zero-leak rule"
+    }
+  ],
+  "phases": [
+    {
+      "id": "P0",
+      "name": "Anchor and tooling",
+      "status": "done"
+    },
+    {
+      "id": "P1",
+      "name": "Container core hardening (server.mjs)",
+      "status": "done (node, not run against a live i2pd)"
+    },
+    {
+      "id": "P2",
+      "name": "Shared contract and test vectors",
+      "status": "done (node and phone copies, byte-identical, checked by test)"
+    },
+    {
+      "id": "P3",
+      "name": "Android bridge (method passthrough, async, dApp split)",
+      "status": "done in source (DinsWire tested standalone; APK not built, no Android SDK)"
+    },
+    {
+      "id": "P4",
+      "name": "Phone I2P-only transport and signed introduction",
+      "status": "done (transport.ts I2P-only, notes.ts sealed mailbox notes, directory.ts rerouted)"
+    },
+    {
+      "id": "P5",
+      "name": "Zero-knowledge discovery roll-up (listed and private)",
+      "status": "done (rollup.ts, zero-knowledge listed/private discovery, end-to-end tested)"
+    },
+    {
+      "id": "P6",
+      "name": "Tier 1 module hardening (storage, delivery, presence, phonebook, container, fault, mesh)",
+      "status": "partial (keep, delivery, directory done; presence, phonebook, container, fault, mesh open)"
+    },
+    {
+      "id": "P7",
+      "name": "GUI honesty states and integration tests",
+      "status": "partial (People and Node screens honest; paused-feature states open)"
+    },
+    {
+      "id": "P8",
+      "name": "Optional container, phone-first P2P, RSAC via DINS, keyring certifications, mirror cross-check",
+      "status": "pending (directive 7)"
+    }
+  ],
+  "changes": [
+    {
+      "phase": "P1+P2",
+      "repo": "node",
+      "summary": "See CHANGELOG.md. contract.mjs, zk.mjs, server.mjs hardening, discovery modes, tests (17 pass)."
+    }
+  ],
+  "knownOpen": [
+    "Bootstrap container destinations are not supplied. Discovery needs at least one reachable container destination configured in the Node screen.",
+    "Wallet RPC, price, swap and NFT fetches are clearnet (about 60 URLs). Needs a container egress design. Out of scope until introduction is solid.",
+    "Android APK cannot be built here without the Android SDK. Java is compile-checked only where stubs allow.",
+    "Unreviewed in depth: crypto.ts, ratchet.ts, wallets.ts, uniswap.ts, phrase.ts, ceremony.tsx, DeviceAnchor.java, mirror.mjs.",
+    "Phone I2pNode destination is still TRANSIENT; direct peer-to-peer notes not yet built.",
+    "Container keyring holds public keys only. Obfuscated bytecode is not a security boundary, so secrecy rests on private keys never leaving the phone.",
+    "Phone tests: tests/discovery.test.mjs (9) and tests/app.test.mjs (3, real hybrid cipher through Vite) pass; Java MainActivity and I2pNode not compiled here."
+  ],
+  "next": "P8 in order: persistent phone destination + direct notes with container fallback; keyring certifications on /v1/keys; RSAC capability tokens accepted by assertAdmin; seed id manifest for mirror cross-check; then remaining Tier-1 modules."
+}

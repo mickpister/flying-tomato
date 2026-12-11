@@ -58,3 +58,24 @@ export function imposterLine(handle: string, phone: string): string {
   const format = `${area}-${digits.slice(3, 6)}-${digits.slice(6, 10)}`;
   return `@${handle} is not the phone book contact ${format}. The key ring did not match.`;
 }
+
+/**
+ * Version 2 of the roll statement. It names the blinded phone token instead of the phone number, so a
+ * card that anyone can read still lets anyone check it without learning the number. Version 1 above is
+ * unchanged and is still what two accepted contacts exchange privately.
+ */
+export function rollStatement2(tp: string, roll: number, xPub: string, kemPub: string): string {
+  return `v2|${tp}|${roll}|${xPub}|${kemPub}`;
+}
+
+export function signRoll2(edSecretHex: string, tp: string, roll: number, xPub: string, kemPub: string): string {
+  return bytesToHex(ed25519.sign(utf8ToBytes(rollStatement2(tp, roll, xPub, kemPub)), hexToBytes(edSecretHex)));
+}
+
+export function verifyRoll2(edPubHex: string, tp: string, roll: number, xPub: string, kemPub: string, signatureHex: string): boolean {
+  try {
+    return ed25519.verify(hexToBytes(signatureHex), utf8ToBytes(rollStatement2(tp, roll, xPub, kemPub)), hexToBytes(edPubHex));
+  } catch {
+    return false;
+  }
+}

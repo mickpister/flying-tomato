@@ -1,4 +1,4 @@
-import { ROUTES, VERSION } from "../../../flying-tomato-node/protocol.mjs";
+import { ROUTES, VERSION } from "./protocol.mjs";
 import { stripe, recover, packFrames } from "./swarm";
 
 export { ROUTES, VERSION };

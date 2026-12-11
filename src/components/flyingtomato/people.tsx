@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { notePhones } from "@/lib/flyingtomato/alive";
-import { keyCommitment, searchDirectory, type PresenceHit } from "@/lib/flyingtomato/directory";
+import { keyCommitment, listingStatus, searchDirectory, searchStatus, type PresenceHit } from "@/lib/flyingtomato/directory";
+import { onlineRoster, type Summary } from "@/lib/flyingtomato/rollup";
 import { isOnline, isPrivate, readAnnouncements, readBlocked, setBlocked, setPrivate, subscribePresence } from "@/lib/flyingtomato/presence";
 import { formatPhone, readBook } from "@/lib/flyingtomato/phonebook";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
@@ -106,6 +107,8 @@ export function PeopleSearch() {
   const [found, setFound] = useState<PresenceHit[]>([]);
   const [looking, setLooking] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [network, setNetwork] = useState<Summary[]>([]);
+  const [netNote, setNetNote] = useState("");
   const blocked = readBlocked();
   const me = secrets ? `${secrets.handle}@flyingtomato` : "";
   const profile = useFlyingTomato((s) => s.profile);
@@ -173,6 +176,26 @@ export function PeopleSearch() {
     return () => window.removeEventListener("tomato-search", onSearch);
   }, []);
 
+  // Everyone who chose to be listed and is online, from containers over I2P. A private person is never in it.
+  useEffect(() => {
+    let stop = false;
+    const load = () => {
+      void onlineRoster()
+        .then((rows) => {
+          if (stop) return;
+          setNetwork(rows.people);
+          setNetNote(rows.reached > 0 ? "" : rows.error ?? "");
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const id = window.setInterval(load, 20_000);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
   useEffect(() => {
     const needle = query.trim();
     if (needle.length < 2) {
@@ -206,6 +229,19 @@ export function PeopleSearch() {
         lab: false,
       });
     }
+    for (const person of network) {
+      const address = `${person.handle}@flyingtomato`;
+      if (address === me) continue;
+      const prior = byAddress.get(address);
+      byAddress.set(address, {
+        address,
+        name: prior?.name || person.displayName,
+        handle: person.handle,
+        online: person.online || prior?.online === true,
+        blocked: blocked.includes(address),
+        lab: false,
+      });
+    }
     for (const peer of peers) {
       if (peer.address === me || byAddress.has(peer.address)) continue;
       const handle = peer.address.replace(/@flyingtomato$/, "");
@@ -219,7 +255,7 @@ export function PeopleSearch() {
       });
     }
     return rank(query, [...byAddress.values()]);
-  }, [peers, me, now, query, blocked]);
+  }, [peers, me, now, query, blocked, network]);
 
   const online = hits.filter((hit) => hit.online).length;
 
@@ -227,6 +263,16 @@ export function PeopleSearch() {
     <div className="relative mb-3">
       <p className="mb-3 text-sm text-fg">
         Your number is {phone ? formatPhone(phone) : "not ready"}. People search that number, or @{mine}.
+      </p>
+      <p className="mb-3 text-sm text-muted">
+        {(() => {
+          const mineNow = listingStatus();
+          const look = searchStatus();
+          if (netNote && !network.length) return `${netNote} Introductions travel only through containers over I2P.`;
+          if (mineNow.at && mineNow.reachable === 0) return `You are not published yet. ${mineNow.error ?? ""}`.trim();
+          if (look.error && query.trim().length >= 2 && found.length === 0) return look.error;
+          return `${network.length} listed ${network.length === 1 ? "person is" : "people are"} online through ${mineNow.reachable || "your"} container${mineNow.reachable === 1 ? "" : "s"}.`;
+        })()}
       </p>
       <div className="mb-3 flex flex-wrap gap-2">
         <button
@@ -239,7 +285,7 @@ export function PeopleSearch() {
             pulse();
           }}
         >
-          {hidden ? "Username hidden" : "Make username discoverable"}
+          {hidden ? "Private: only your exact @name or number finds you" : "Listed: everyone online can see you"}
         </button>
         <button
           type="button"

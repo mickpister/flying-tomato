@@ -59,36 +59,39 @@ public final class I2pNode {
         return json.toString();
     }
 
+    /** Version 0.01 entry point. It always meant POST, so it still does. */
     public String dins(String destination, String path, String body) {
+        return dins("POST", destination, path, body);
+    }
+
+    /** One request to a container over I2P. GET, POST and PUT are the only verbs the route list uses. */
+    public String dins(String method, String destination, String path, String body) {
         try {
+            String verb = DinsWire.verb(method);
+            if (verb == null) return DinsWire.refused("That method is not part of the protocol.");
+            if (!DinsWire.pathOk(path)) return DinsWire.refused("That route is not part of the protocol.");
             seeds.assertClear(path);
             seeds.assertClear(body == null ? "" : body);
-            if (destination == null || destination.trim().length() < 100) return "{\"error\":\"That destination is not a container.\"}";
-            Socket socket = openSam(25000);
+            if (destination == null || destination.trim().length() < 100) return DinsWire.refused("That destination is not a container.");
+            // Building an I2P tunnel can take a while. The read timeout is per read, not per request.
+            Socket socket = openSam(60000);
             try {
                 String greeted = exchange(socket, "HELLO VERSION MIN=3.0 MAX=3.1\n");
-                if (!greeted.contains("RESULT=OK")) return "{\"error\":\"The router did not answer.\"}";
+                if (!greeted.contains("RESULT=OK")) return DinsWire.refused("The router did not answer.");
                 String ready = exchange(socket, "STREAM CONNECT ID=ft DESTINATION=" + destination.trim() + " SILENT=false\n");
-                if (!ready.contains("RESULT=OK")) return "{\"error\":\"The container did not accept the stream.\"}";
-                byte[] payload = (body == null ? "{}" : body).getBytes(StandardCharsets.UTF_8);
-                String head = "POST " + path + " HTTP/1.1\r\nHost: dins\r\nContent-Type: application/json\r\nContent-Length: " + payload.length + "\r\nConnection: close\r\n\r\n";
+                if (!ready.contains("RESULT=OK")) return DinsWire.refused("The container did not accept the stream.");
+                byte[] payload = verb.equals("GET") ? new byte[0] : (body == null ? "{}" : body).getBytes(StandardCharsets.UTF_8);
                 OutputStream out = socket.getOutputStream();
-                out.write(head.getBytes(StandardCharsets.UTF_8));
+                out.write(DinsWire.head(verb, path, payload.length));
                 out.write(payload);
                 out.flush();
-                ByteArrayOutputStream got = new ByteArrayOutputStream();
-                InputStream in = socket.getInputStream();
-                byte[] buf = new byte[2048];
-                int n;
-                while ((n = in.read(buf)) >= 0 && got.size() < 200000) got.write(buf, 0, n);
-                String text = got.toString(StandardCharsets.UTF_8);
-                int split = text.indexOf("\r\n\r\n");
-                return split >= 0 ? text.substring(split + 4) : text;
+                String reply = DinsWire.body(socket.getInputStream());
+                return reply == null ? DinsWire.refused("The container's reply was larger than this phone reads.") : reply;
             } finally {
                 socket.close();
             }
         } catch (Exception err) {
-            return "{\"error\":\"The container did not answer.\"}";
+            return DinsWire.refused("The container did not answer.");
         }
     }
 

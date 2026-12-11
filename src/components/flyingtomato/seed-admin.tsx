@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { noteSeed } from "@/lib/flyingtomato/alive";
+import { listingStatus } from "@/lib/flyingtomato/directory";
+import { addSeed, removeSeed, readSeeds } from "@/lib/flyingtomato/seeds";
 import { VERSION } from "@/lib/flyingtomato/node-link";
 import { Button, Card } from "./ui";
 
@@ -16,6 +18,8 @@ export function SeedAdmin() {
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
   const [mirror, setMirror] = useState(false);
+  const [status, setStatus] = useState<Status | null>(null);
+  const [seedsNow, setSeedsNow] = useState(() => readSeeds());
 
   async function call(path: string, body: Record<string, unknown>) {
     const native = bridge();
@@ -74,6 +78,52 @@ export function SeedAdmin() {
           </p>
         ) : null}
         {note ? <p className="mt-2 text-sm text-muted">{note}</p> : null}
+      </Card>
+      <Card>
+        <h2 className="text-base text-fg">Finding people</h2>
+        <p className="mt-1 text-sm text-muted">
+          People are found and introduced through containers over I2P, never through a public server. Add the container above, or a community one, and this phone lists itself there if you chose to be listed.
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button
+            onClick={() => {
+              setNote(addSeed(dest) ? "This container now carries your introductions." : "That is not a container destination.");
+              setSeedsNow(readSeeds());
+            }}
+          >
+            Use this container
+          </Button>
+        </div>
+        {seedsNow.length === 0 ? (
+          <p className="mt-2 text-sm text-muted">No container is set, so nobody can find you and you cannot find anyone yet.</p>
+        ) : (
+          <ul className="mt-2 grid gap-1 text-sm text-fg">
+            {seedsNow.map((seed) => (
+              <li key={seed.dest} className="flex items-center justify-between gap-2">
+                <span>{seed.label}</span>
+                {seed.own ? (
+                  <Button
+                    variant="quiet"
+                    onClick={() => {
+                      removeSeed(seed.dest);
+                      setSeedsNow(readSeeds());
+                    }}
+                  >
+                    Remove
+                  </Button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="mt-2 text-sm text-muted">
+          {(() => {
+            const now = listingStatus();
+            if (!now.at) return "Not published yet.";
+            if (now.reachable > 0) return `${now.listed ? "Listed" : "Private"} on ${now.reachable} of ${now.asked} containers.`;
+            return now.error ?? "No container answered.";
+          })()}
+        </p>
       </Card>
       <Card>
         <label className="block text-sm text-fg">

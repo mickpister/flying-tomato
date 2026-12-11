@@ -71,7 +71,7 @@ export async function proveSol(signature: string, payer: string, min = THREAD_LA
       if (tx.meta?.err) throw new Error("The Solana payment failed on chain.");
       const lists = [tx.transaction?.message?.instructions ?? [], ...(tx.meta?.innerInstructions ?? []).flatMap((item) => item.instructions ?? [])];
       for (const list of lists) {
-        for (const ix of list) {
+        for (const ix of Array.isArray(list) ? list : [list]) {
           const info = ix.parsed?.info;
           if (
             ix.program === "system" &&

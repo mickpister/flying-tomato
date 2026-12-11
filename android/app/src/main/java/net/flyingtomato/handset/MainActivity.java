@@ -26,6 +26,8 @@ import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -66,6 +68,15 @@ public class MainActivity extends Activity {
     private String pendingLink;
     private SeedGate seeds;
     private I2pNode i2p;
+    /** Container calls wait on I2P, so they run here and never on the page's own thread. */
+    private final ExecutorService dinsPool =
+            Executors.newFixedThreadPool(
+                    3,
+                    task -> {
+                        Thread thread = new Thread(task, "dins");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -424,6 +435,35 @@ public class MainActivity extends Activity {
             return i2p.dins(dest, path, body);
         }
 
+        /** Same as dinsAdmin with the verb the route list names (GET, POST or PUT). */
+        @JavascriptInterface
+        public String dinsCall(String method, String dest, String path, String body) {
+            if (seeds.leaves(path) || seeds.leaves(body)) return "{\"error\":\"Refused.\"}";
+            return i2p.dins(method, dest, path, body);
+        }
+
+        /** Same call without freezing the page. The answer arrives as window.__ftDins(ticket, text). */
+        @JavascriptInterface
+        public void dinsAsk(String ticket, String method, String dest, String path, String body) {
+            final String id = ticket == null ? "" : ticket;
+            if (!id.matches("[A-Za-z0-9_.-]{1,64}")) return;
+            dinsPool.execute(
+                    () -> {
+                        String reply =
+                                seeds.leaves(path) || seeds.leaves(body)
+                                        ? "{\"error\":\"Refused.\"}"
+                                        : i2p.dins(method, dest, path, body);
+                        runOnUiThread(
+                                () -> {
+                                    if (webView != null) {
+                                        webView.evaluateJavascript(
+                                                "window.__ftDins&&window.__ftDins(" + JSONObject.quote(id) + "," + JSONObject.quote(reply) + ")",
+                                                null);
+                                    }
+                                });
+                    });
+        }
+
         @JavascriptInterface
         public String i2pConnect(String name, String line) {
             if (seeds.leaves(name) || seeds.leaves(line)) {
@@ -442,6 +482,18 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void bioUnlock() {
             runOnUiThread(() -> openFingerprint());
+        }
+    }
+
+    /**
+     * What a website opened in the dApp view may call. Only the wallet request, which the person must
+     * approve in a dialog. It cannot reach the container, the lock key, the fingerprint, files or the
+     * recovery phrase checks, because those belong to the app's own page.
+     */
+    public class SiteBridge {
+        @JavascriptInterface
+        public void web3Ask(String body) {
+            new Saver().web3Ask(body);
         }
     }
 
@@ -592,7 +644,9 @@ public class MainActivity extends Activity {
             WebSettings siteSettings = dappView.getSettings();
             siteSettings.setJavaScriptEnabled(true);
             siteSettings.setDomStorageEnabled(true);
-            dappView.addJavascriptInterface(new Saver(), "Tomato");
+            siteSettings.setAllowFileAccess(false);
+            siteSettings.setAllowContentAccess(false);
+            dappView.addJavascriptInterface(new SiteBridge(), "Tomato");
             dappView.setWebViewClient(
                     new WebViewClient() {
                         @Override

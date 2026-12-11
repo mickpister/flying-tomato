@@ -29,7 +29,7 @@ import {
   hexToBytes,
   wrapRoot,
 } from "./crypto";
-import { commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullDrops, pullNotes, type PresenceHit } from "./directory";
+import { bindIdentity, commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullDrops, pullNotes, syncListing, unbindIdentity, type PresenceHit } from "./directory";
 import { hasReceipt, markReceipt, opener, pushNews, setOpener, takeNews, touchSeen } from "./delivery";
 import { createDirectoryContent, createMesh, isLabAddress } from "./mesh";
 import { announce, answerInvite as markInvite, askInvite, isPrivate, postDrop, readAnnouncements, readInvites, restoreDrops, silence, takeDrops, type Announcement, type Invite } from "./presence";
@@ -402,6 +402,12 @@ function announceSecrets(secrets: SessionSecrets) {
     wallets,
     listed: !isPrivate(),
   });
+  // Containers over I2P: bind this identity, then keep its listing and its beat current.
+  bindIdentity(
+    { handle: secrets.handle, displayName: secrets.displayName, phone, edSecret: secrets.edSecret, edPub: secrets.edPub, xPub: secrets.xPub, kemPub: secrets.kemPub },
+    { xSecret: secrets.xSecret, kemSecret: secrets.kemSecret },
+  );
+  void syncListing(!isPrivate());
   if (!isPrivate()) {
     const hit: PresenceHit = {
       address: `${secrets.handle}@flyingtomato`,
@@ -858,6 +864,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     pinHold = null;
     const address = get().profile?.address;
     if (address) silence(address);
+    unbindIdentity();
     set({
       phase: "locked",
       secrets: null,
@@ -873,6 +880,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     pinHold = null;
     const address = get().profile?.address;
     if (address) silence(address);
+    unbindIdentity();
     localStorage.removeItem(VAULT_KEY);
     const mesh = loadMesh();
     const content = createDirectoryContent();
@@ -1361,8 +1369,12 @@ export const useFlyingTomato = create<State>((set, get) => ({
     }
     const me = `${secrets.handle}@flyingtomato`;
     setOpener(address, "me");
-    await publishNote(secrets.edSecret, { type: "hello", from: me, fromName: secrets.displayName, to: address });
-    set({ notice: `Hello sent to ${name}. Waiting for them to accept a chat.` });
+    const sent = await publishNote(secrets.edSecret, { type: "hello", from: me, fromName: secrets.displayName, to: address });
+    set({
+      notice: sent
+        ? `Hello sent to ${name} through a container. Waiting for them to accept a chat.`
+        : `Hello to ${name} did not reach a container. Check the Node screen, then try again.`,
+    });
   },
   authorize: (address) => {
     const { secrets, peers, relays, letters, circles, roster } = get();

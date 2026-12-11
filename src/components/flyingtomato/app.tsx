@@ -5,6 +5,7 @@ import type { ViewId } from "@/lib/flyingtomato/types";
 import { setDesk, useDesk, type Desk } from "@/lib/flyingtomato/desk";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
 import { searchDirectory } from "@/lib/flyingtomato/directory";
+import { cardFor, tokens } from "@/lib/flyingtomato/rollup";
 import { touchSeen } from "@/lib/flyingtomato/delivery";
 import { setBlocked, subscribePresence } from "@/lib/flyingtomato/presence";
 import { finishPhantomRedirect } from "@/lib/flyingtomato/external-wallets";
@@ -618,13 +619,14 @@ function LinkAsk() {
           }
           void searchDirectory(link.u).then((rows) => {
             const hit = rows.find((row) => row.handle.toLowerCase() === link.u.toLowerCase());
-            const got = (hit?.phone ?? "").replace(/\D/g, "");
             const want = link.p.replace(/\D/g, "");
             if (!hit) {
               setNote("That name is not online.");
               return;
             }
-            if (want && got && !got.endsWith(want.slice(-8)) && !want.endsWith(got.slice(-8))) {
+            // the container never holds numbers, so compare blinded tokens: the card's against the link's
+            const theirs = cardFor(hit.address)?.tp;
+            if (want && theirs && theirs !== tokens("p", want).token) {
               setNote("That number does not match this name.");
               return;
             }

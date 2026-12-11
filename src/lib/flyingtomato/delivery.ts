@@ -32,25 +32,43 @@ export function seenAt(address: string): number {
   return readMap(SEEN)[address] ?? 0;
 }
 
+function readStrings(key: string): Record<string, string> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, string>;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readList(key: string): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) ?? "[]") as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 export function setOpener(address: string, who: "me" | "them") {
-  const map = JSON.parse(localStorage.getItem(OPENER) ?? "{}") as Record<string, string>;
+  const map = readStrings(OPENER);
   if (!map[address]) map[address] = who;
   localStorage.setItem(OPENER, JSON.stringify(map));
 }
 
 export function opener(address: string): "me" | "them" | null {
-  const map = JSON.parse(localStorage.getItem(OPENER) ?? "{}") as Record<string, string>;
+  const map = readStrings(OPENER);
   return map[address] === "them" ? "them" : map[address] === "me" ? "me" : null;
 }
 
 export function pushNews(text: string) {
-  const list = JSON.parse(localStorage.getItem(NEWS) ?? "[]") as string[];
+  const list = readList(NEWS);
   list.push(text);
   localStorage.setItem(NEWS, JSON.stringify(list.slice(-20)));
 }
 
 export function takeNews(): string | null {
-  const list = JSON.parse(localStorage.getItem(NEWS) ?? "[]") as string[];
+  const list = readList(NEWS);
   const next = list.shift() ?? null;
   localStorage.setItem(NEWS, JSON.stringify(list));
   return next;

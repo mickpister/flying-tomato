@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { BookOpen, CircleHelp, Compass, Mail } from "lucide-react";
 import { WikiAsk, WikiStart, WikiTech } from "./wiki-pages";
 import { Card } from "./ui";
@@ -54,7 +54,7 @@ export function WikiView() {
   );
 }
 
-function Step({ n, title, children }: { n: number; title: string; children: string }) {
+function Step({ n, title, children }: { n: number; title: string; children: ReactNode }) {
   return (
     <div className="mt-3">
       <p className="text-sm font-medium text-fg">

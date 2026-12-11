@@ -1,0 +1,53 @@
+export const CONTRACT: number;
+export const LIMITS: {
+  fileBytes: number;
+  bodyBytes: number;
+  replyBytes: number;
+  pieceBytes: number;
+  mailboxCells: number;
+  mailboxTtlMs: number;
+  skewMs: number;
+  noteBytes: number;
+};
+export const DISCOVERY: {
+  beatMs: number;
+  onlineMs: number;
+  forgetMs: number;
+  rosterPage: number;
+  findMax: number;
+  records: number;
+};
+export const MAILBOX_POW_BITS: number;
+export function normHandle(value: unknown): string;
+export function normPhone(value: unknown): string;
+export function canon(value: unknown): string;
+export function hex(bytes: Uint8Array): string;
+export function isHex(value: unknown, bytes: number): boolean;
+export function token(kind: "h" | "p", value: string): string;
+export function tokenAndSeal(kind: "h" | "p", value: string): { token: string; sealKey: Uint8Array };
+export function seal(key: Uint8Array, plain: string): string;
+export function unseal(key: Uint8Array, sealed: string): string;
+export function powOk(cell: Uint8Array, nonceHex: string, bits?: number): boolean;
+export function minePow(cell: Uint8Array, bits?: number): string;
+export type DiscoverRecord = {
+  th: string;
+  tp: string;
+  commitment: string;
+  edPub: string;
+  listed: boolean;
+  ts: number;
+  sealH?: string;
+  sealP?: string;
+  card?: unknown;
+};
+export const lines: {
+  keys(card: { handle: string; edPub: string; xPub: string; kemPub: string; ts: number }): string;
+  mailbox(to: string, ts: number): string;
+  handshake(nonce: string, handle: string, edPub: string): string;
+  discover(r: DiscoverRecord): string;
+  beat(edPub: string, ts: number): string;
+  drop(edPub: string, ts: number): string;
+  supersede(th: string, tp: string, oldEd: string, newEd: string, ts: number): string;
+  proofContext(th: string, tp: string, ts: number, nodePub: string): string;
+  site(name: string, bodyHashHex: string, edPub: string, ts: number): string;
+};

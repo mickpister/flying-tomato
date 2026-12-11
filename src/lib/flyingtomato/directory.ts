@@ -1,13 +1,20 @@
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { verifyRoll } from "./keyroll";
+import { verifyRoll, verifyRoll2 } from "./keyroll";
 import { readBook } from "./phonebook";
 import { assertClear, phraseMaterial } from "./vault";
 import { openBulb } from "./pch";
 import { offerOf, type Contributor } from "./storm";
 import { orderBound, type BookOrder } from "./book";
 import type { Announcement } from "./presence";
+import { sealHybrid, openHybrid } from "./crypto";
+import { pushNews } from "./delivery";
+import { DISCOVERY } from "./contract.mjs";
+import { homeSeeds } from "./seeds";
+import { TransportError } from "./transport";
+import { beat, buildCard, cardFor, commitmentOf, find, publish, rememberCard, type Card, type Outcome, type Self } from "./rollup";
+import { pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
 const PRESENCE_KIND = 30420;
@@ -48,6 +55,8 @@ export type NetNote = {
   to: string;
   id?: string;
   card?: Announcement;
+  /** The sender's public discovery card, so the person who answers knows which container reaches them. No phone number. */
+  peer?: Card;
 };
 
 function nostrSecret(edSecretHex: string): Uint8Array {
@@ -71,7 +80,30 @@ function signedEvent(edSecretHex: string, kind: number, tags: string[][], conten
   return { id: bytesToHex(idBytes), pubkey: pub, created_at, kind, tags, content, sig };
 }
 
+/**
+ * Decision D2. The relay code below speaks to public servers from this phone's own address, so it is closed.
+ * It stays in the file, unchanged, so the logical model is intact, and so a build for a closed test network
+ * can open it on purpose. There is no screen, setting or link that turns it on.
+ */
+export function legacyClearnet(): boolean {
+  return false;
+}
+
+let closedCalls = 0;
+const closedFeatures = new Set<string>();
+
+/** What the person is told when a feature that has not moved to containers yet is asked to run. */
+export function networkNotice(): string | null {
+  if (closedCalls === 0) return null;
+  return "Forum threads, shops, rooms and calls between phones are paused. They need a container over I2P, and this phone will not reach for the open internet instead.";
+}
+
 function relayCall(kind: "pub" | "req", payload: unknown, ms = 4500): Promise<unknown[]> {
+  if (!legacyClearnet()) {
+    closedCalls += 1;
+    closedFeatures.add(kind);
+    return Promise.resolve([]);
+  }
   if (kind === "pub") assertClear(JSON.stringify(payload));
   const found: unknown[] = [];
   return new Promise((resolve) => {
@@ -154,6 +186,8 @@ export async function publishPresence(
   edSecretHex: string,
   hit: PresenceHit,
 ): Promise<void> {
+  // Listing now goes through syncListing (containers over I2P). This relay path is closed.
+  if (!legacyClearnet()) return;
   assertClear(JSON.stringify(hit));
   const digits = phoneDigits(hit.phone);
   const event = signedEvent(
@@ -165,7 +199,8 @@ export async function publishPresence(
   await relayCall("pub", event);
 }
 
-export async function publishNote(edSecretHex: string, note: NetNote): Promise<void> {
+export async function publishNote(edSecretHex: string, note: NetNote): Promise<boolean> {
+  if (!legacyClearnet()) return sendNote(note);
   assertClear(JSON.stringify(note));
   const event = signedEvent(
     edSecretHex,
@@ -174,9 +209,10 @@ export async function publishNote(edSecretHex: string, note: NetNote): Promise<v
     JSON.stringify(note),
   );
   await relayCall("pub", event);
+  return true;
 }
 
-export async function searchDirectory(query: string): Promise<PresenceHit[]> {
+async function searchDirectoryClearnet(query: string): Promise<PresenceHit[]> {
   const needle = query.trim().toLowerCase().replace(/^@/, "");
   const digits = phoneDigits(query);
   const filters: Record<string, unknown>[] = [];
@@ -220,6 +256,7 @@ export async function searchDirectory(query: string): Promise<PresenceHit[]> {
 }
 
 export async function pullNotes(address: string): Promise<NetNote[]> {
+  if (!legacyClearnet()) return receiveNotes(address);
   const rows = await relayCall("req", { kinds: [NOTE_KIND], "#d": [address], limit: 30 });
   const notes: NetNote[] = [];
   for (const raw of rows) {
@@ -244,12 +281,17 @@ export async function pullNotes(address: string): Promise<NetNote[]> {
 }
 
 export async function publishDrop(edSecretHex: string, to: string, body: string): Promise<void> {
+  if (!legacyClearnet()) {
+    await sendDrop(to, body);
+    return;
+  }
   assertClear(body);
   const event = signedEvent(edSecretHex, DROP_KIND, [["d", to], ["t", "flying-tomato-mail"]], body);
   await relayCall("pub", event);
 }
 
 export async function pullDrops(address: string): Promise<string[]> {
+  if (!legacyClearnet()) return receiveDrops(address);
   const rows = await relayCall("req", { kinds: [DROP_KIND], "#d": [address], limit: 20 });
   const bodies: string[] = [];
   for (const raw of rows) {
@@ -588,6 +630,10 @@ function deliverCall(packet: CallPacket) {
 
 function ensureCallSockets() {
   if (!callSelf) return;
+  if (!legacyClearnet()) {
+    closedCalls += 1;
+    return;
+  }
   for (const url of callRelays()) {
     const existing = callSockets.get(url);
     if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) continue;
@@ -648,4 +694,241 @@ export function pushCall(packet: CallPacket) {
   if (!callSecretHex) return;
   rememberPacket(packet);
   for (const [url, socket] of callSockets) flushCall(url, socket);
+}
+
+
+// ===========================================================================
+// Containers over I2P. Everything below is the live path. The relay code above is closed (see legacyClearnet).
+// ===========================================================================
+
+type Bound = { self: Self; keys: SelfKeys };
+let bound: Bound | null = null;
+
+/** Called with the unlocked identity. The directory never keeps the recovery phrase, only what a card and a note need. */
+export function bindIdentity(self: Self, keys: Pick<SelfKeys, "xSecret" | "kemSecret">): void {
+  bound = { self, keys: { edSecret: self.edSecret, edPub: self.edPub, xSecret: keys.xSecret, kemSecret: keys.kemSecret } };
+}
+
+export function unbindIdentity(): void {
+  bound = null;
+  listing = { published: false, listed: null, key: "", lastBeat: 0, lastPublish: 0, busy: false };
+  queues.notes.length = 0;
+  queues.drops.length = 0;
+  lastPump = 0;
+}
+
+const sealer = {
+  seal: (plain: string, xPub: string, kemPub: string) => sealHybrid(plain, xPub, kemPub),
+  open: (envelope: unknown, xSecret: string, kemSecret: string) => openHybrid(envelope as Parameters<typeof openHybrid>[0], xSecret, kemSecret),
+};
+
+// ------------------------------------------------------------------ listing
+
+type Listing = { published: boolean; listed: boolean | null; key: string; lastBeat: number; lastPublish: number; busy: boolean };
+let listing: Listing = { published: false, listed: null, key: "", lastBeat: 0, lastPublish: 0, busy: false };
+let lastOutcome: (Outcome & { at: number; listed: boolean }) | null = null;
+const REPUBLISH_MS = 20 * 60 * 1000;
+
+/** What the screens show. Honest about whether anyone can find this phone right now. */
+export function listingStatus(): { reachable: number; asked: number; listed: boolean | null; error?: string; at: number } {
+  return { reachable: lastOutcome?.reached ?? 0, asked: lastOutcome?.asked ?? 0, listed: listing.listed, error: lastOutcome?.error, at: lastOutcome?.at ?? 0 };
+}
+
+/**
+ * Keeps this phone's record on its containers. Listed: published, then a signed beat every DISCOVERY.beatMs so
+ * "online" means online. Private: published once with sealed copies only, with no beat and no roster entry.
+ * Safe to call as often as the pulse does. It does nothing until something is due.
+ */
+export async function syncListing(listed: boolean): Promise<void> {
+  if (!bound || listing.busy) return;
+  const now = Date.now();
+  const key = `${listed ? 1 : 0}|${homeSeeds().join(",")}`;
+  const mustPublish = !listing.published || listing.key !== key || now - listing.lastPublish > REPUBLISH_MS;
+  const mustBeat = listed && now - listing.lastBeat > DISCOVERY.beatMs;
+  if (!mustPublish && !mustBeat) return;
+  listing.busy = true;
+  try {
+    let out: Outcome;
+    if (mustPublish) {
+      out = await publish(bound.self, listed);
+      if (out.reached > 0) listing = { ...listing, published: true, listed, key, lastPublish: now, lastBeat: now };
+    } else {
+      const b = await beat(bound.self);
+      out = b;
+      if (b.republish) listing.published = false;
+      else if (b.reached > 0) listing.lastBeat = now;
+    }
+    lastOutcome = { ...out, at: Date.now(), listed };
+  } catch (err) {
+    lastOutcome = { reached: 0, asked: 0, error: err instanceof Error ? err.message : "The container did not answer.", at: Date.now(), listed };
+  } finally {
+    listing.busy = false;
+  }
+}
+
+// ------------------------------------------------------------------- search
+
+let lastSearch: { error?: string; asked: number; reached: number } = { asked: 0, reached: 0 };
+
+export function searchStatus(): { error?: string; asked: number; reached: number } {
+  return lastSearch;
+}
+
+export async function searchDirectory(query: string): Promise<PresenceHit[]> {
+  const needle = query.trim().toLowerCase().replace(/^@/, "");
+  const digits = phoneDigits(query);
+  const hits: PresenceHit[] = [];
+  if (needle || digits.length >= 4) {
+    try {
+      const result = await find(query);
+      lastSearch = { error: result.error, asked: result.asked, reached: result.reached };
+      for (const row of result.found) {
+        rememberCard(row.card);
+        const hit: PresenceHit & { listed?: boolean } = {
+          address: `${row.card.handle}@flyingtomato`,
+          handle: row.card.handle,
+          displayName: row.card.displayName,
+          at: Date.now() - row.ageMs,
+          commitment: commitmentOf(row.card.xPub, row.card.kemPub, row.card.edPub),
+        };
+        if (!row.listed) hit.listed = false;
+        if (!hits.some((item) => item.address === hit.address)) hits.push(hit);
+      }
+    } catch (err) {
+      lastSearch = { error: err instanceof Error ? err.message : "The search did not finish.", asked: 0, reached: 0 };
+    }
+    for (const card of readBook()) {
+      if (!card.address || !card.handle) continue;
+      if (!matchesQuery(card.handle, card.displayName, card.phone, needle, digits)) continue;
+      if (hits.some((item) => item.address === card.address)) continue;
+      hits.push({
+        address: card.address,
+        handle: card.handle,
+        displayName: card.displayName,
+        phone: card.phone,
+        at: Date.now(),
+        commitment: keyCommitment(card.xPub, card.kemPub, card.edPub),
+      });
+    }
+  }
+  return hits.sort((a, b) => b.at - a.at);
+}
+
+// -------------------------------------------------------------------- notes
+
+function peerFor(address: string): Peer | null {
+  const card = cardFor(address);
+  if (card) return { edPub: card.edPub, xPub: card.xPub, kemPub: card.kemPub, home: card.home.length ? card.home : homeSeeds() };
+  // Someone already in the phone book or seen on this device: same containers as ours is the best guess.
+  const booked = readBook().find((item) => item.address === address);
+  if (booked?.edPub && booked.xPub && booked.kemPub) return { edPub: booked.edPub, xPub: booked.xPub, kemPub: booked.kemPub, home: homeSeeds() };
+  return null;
+}
+
+function tell(text: string) {
+  try {
+    pushNews(text);
+  } catch {
+    // the notice is a courtesy; the failure is still returned to the caller
+  }
+}
+
+async function sendNote(note: NetNote): Promise<boolean> {
+  if (!bound) return false;
+  let peer = peerFor(note.to);
+  if (!peer) {
+    // A name seen on the online list has no card on this phone yet. An exact lookup fetches and checks it.
+    try {
+      const handle = note.to.replace(/@flyingtomato$/, "");
+      const result = await find(handle);
+      const hit = result.found.find((row) => row.card.handle === handle);
+      if (hit) {
+        rememberCard(hit.card);
+        peer = peerFor(note.to);
+      }
+    } catch {
+      peer = null;
+    }
+  }
+  if (!peer) {
+    tell("That person's keys are not on this phone yet. Search their @name again.");
+    return false;
+  }
+  try {
+    const body = JSON.stringify({ ...note, peer: note.peer ?? buildCard(bound.self) });
+    assertClear(body);
+    const out = await sendMailbox(bound.keys, peer, "n", body, sealer);
+    if (out.posted === 0) {
+      tell(out.error ? `The note did not reach a container: ${out.error}` : "The note did not reach a container.");
+      return false;
+    }
+    return true;
+  } catch (err) {
+    tell(err instanceof Error ? err.message : "The note was not sent.");
+    return false;
+  }
+}
+
+async function sendDrop(to: string, body: string): Promise<void> {
+  if (!bound) return;
+  const peer = peerFor(to);
+  if (!peer) throw new TransportError("refused", "That person's keys are not on this phone yet.");
+  const out = await sendMailbox(bound.keys, peer, "d", body, sealer);
+  if (out.posted === 0) throw new TransportError("unreachable", out.error ?? "The message did not reach a container.");
+}
+
+const queues = { notes: [] as Item[], drops: [] as Item[] };
+let pumping = false;
+let lastPump = 0;
+const PUMP_MS = 7000;
+
+/** One mailbox read feeds both queues, so reading notes can never swallow a mail drop or the other way round. */
+async function pump(): Promise<void> {
+  if (!bound || pumping || Date.now() - lastPump < PUMP_MS) return;
+  pumping = true;
+  try {
+    const got = await pullMailbox(bound.keys, sealer);
+    lastPump = Date.now();
+    for (const item of got.items) (item.kind === "n" ? queues.notes : queues.drops).push(item);
+  } catch {
+    lastPump = Date.now();
+  } finally {
+    pumping = false;
+  }
+}
+
+async function receiveNotes(address: string): Promise<NetNote[]> {
+  await pump();
+  const items = queues.notes.splice(0);
+  const notes: NetNote[] = [];
+  for (const item of items) {
+    try {
+      if (phraseMaterial(item.body)) continue;
+      const note = JSON.parse(item.body) as NetNote;
+      if (note?.to !== address || !note.from || !note.type) continue;
+      const peer = note.peer;
+      if (peer) {
+        // The card must be the sender's own: same key as the signed wire item, and its roll must check.
+        if (peer.edPub !== item.from || `${peer.handle}@flyingtomato` !== note.from) continue;
+        if (!verifyRoll2(peer.edPub, peer.tp, peer.roll, peer.xPub, peer.kemPub, peer.rollSig2)) continue;
+        rememberCard(peer);
+      }
+      if (note.type === "keys" && note.card) {
+        const card = note.card;
+        if (!card.rollSig || card.roll == null || !card.phone) continue;
+        if (!verifyRoll(card.edPub, card.phone, card.roll, card.xPub, card.kemPub, card.rollSig)) continue;
+        if (card.address !== note.from || card.edPub !== item.from) continue;
+      }
+      notes.push(note);
+    } catch {
+      // skip a note this phone cannot read
+    }
+  }
+  return notes;
+}
+
+async function receiveDrops(address: string): Promise<string[]> {
+  await pump();
+  void address;
+  return queues.drops.splice(0).filter((item) => !phraseMaterial(item.body)).map((item) => item.body);
 }

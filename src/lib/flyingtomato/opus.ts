@@ -100,7 +100,7 @@ export async function openOpusLink(mode: RingMode): Promise<OpusLink> {
     bitrate: spec.bitrate,
     setBitrate(next: number) {
       ctl(SET_BITRATE, next);
-      this.bitrate = next;
+      (this as { bitrate: number }).bitrate = next;
     },
     encode(pcm) {
       if (pcm.length !== frameSamples) throw new Error("Opus frame is the wrong length.");

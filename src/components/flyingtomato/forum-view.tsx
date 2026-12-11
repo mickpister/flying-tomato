@@ -70,14 +70,14 @@ export function ForumView() {
     const tick = async () => {
       const rows = await liveRooms().catch(() => []);
       if (stop) return;
-      setOpen(rows.filter((row) => row.visibility === "public" || visiblePrivate(row.host, handle)) as ThreadRoom[]);
+      setOpen(rows.filter((row) => row.visibility === "public" || visiblePrivate(row.host, handle)) as unknown as ThreadRoom[]);
       if (!secrets || !current) return;
       const local = loadRooms().find((item) => item.id === current);
       if (!local) return;
       const next =
         local.visibility === "public"
           ? await takePublic(local).catch(() => local)
-          : await takePrivate(local, secrets).catch(() => local);
+          : await takePrivate(local, { address: `${secrets.handle}@flyingtomato`, xSecret: secrets.xSecret, kemSecret: secrets.kemSecret }).catch(() => local);
       if (!stop) remember(next);
     };
     void tick();
@@ -267,7 +267,7 @@ export function ForumView() {
       const next =
         room.visibility === "public"
           ? await sayPublic(secrets.edSecret, room, secrets.handle, text.trim(), file, reply ?? undefined)
-          : await sayPrivate(secrets.edSecret, room, secrets.handle, text.trim(), file, secrets);
+          : await sayPrivate(secrets.edSecret, room, secrets.handle, text.trim(), file, { address: `${secrets.handle}@flyingtomato`, xPub: secrets.xPub, kemPub: secrets.kemPub, xSecret: secrets.xSecret, kemSecret: secrets.kemSecret });
       remember(next);
       setText("");
       setReply(null);

@@ -1,0 +1,324 @@
+/**
+ * The zero-knowledge roll-up: how this phone becomes findable, and how it finds others, through containers only.
+ *
+ *   tokens   th = KDF(handle), tp = KDF(phone). The container stores these and never the handle or the number.
+ *   proof    a Schnorr proof of knowledge of the commitment's secret (zkroll), bound to one container, both
+ *            tokens and the time, so it cannot be replayed to another container or another name.
+ *   record   signed by the phone's ed25519 key. A listed record carries a public card. A private record carries
+ *            two sealed copies that open only for someone who already knows the exact handle or number.
+ *   roll     the card carries a signed roll counter (keyroll v2) so a key change is a visible, signed event.
+ *
+ * Nothing here opens a connection of its own. Every call goes through transport.ts.
+ */
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { canon, isHex, lines, normHandle, normPhone, seal, tokenAndSeal, unseal } from "./contract.mjs";
+import { isRecord, keepRead, keepWrite } from "./keep.ts";
+import { signRoll2, verifyRoll2 } from "./keyroll.ts";
+import { homeSeeds, queryOrder } from "./seeds.ts";
+import { ask, query, TransportError } from "./transport.ts";
+import { commit, prove, verify } from "./zkroll.ts";
+
+export type Self = {
+  handle: string;
+  displayName: string;
+  phone: string;
+  edSecret: string;
+  edPub: string;
+  xPub: string;
+  kemPub: string;
+};
+
+/** What anyone may read about a listed person, and what a private person's sealed copies contain. No phone number. */
+export type Card = {
+  handle: string;
+  displayName: string;
+  xPub: string;
+  kemPub: string;
+  edPub: string;
+  roll: number;
+  tp: string;
+  rollSig2: string;
+  home: string[];
+};
+
+export type Found = { card: Card; listed: boolean; online: boolean; ageMs: number; exact: boolean };
+export type Summary = { edPub: string; handle: string; displayName: string; ageMs: number; online: boolean };
+
+const ROLL_KEY = "flyingtomato.roll.v1";
+const CARDS_KEY = "flyingtomato.cards.v1";
+
+// ---------------------------------------------------------------- tokens
+
+type Tokens = ReturnType<typeof tokenAndSeal>;
+const memo = new Map<string, Tokens>();
+
+/** scrypt is deliberately slow, so each handle and number is derived once per session. */
+export function tokens(kind: "h" | "p", value: string): Tokens {
+  const key = `${kind}|${kind === "h" ? normHandle(value) : normPhone(value)}`;
+  let row = memo.get(key);
+  if (!row) {
+    row = tokenAndSeal(kind, value);
+    if (memo.size > 32) memo.clear();
+    memo.set(key, row);
+  }
+  return row;
+}
+
+export function currentRoll(): number {
+  const n = keepRead<number>(ROLL_KEY, 1, (v): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1);
+  return n;
+}
+
+export function bumpRoll(): number {
+  const next = currentRoll() + 1;
+  keepWrite(ROLL_KEY, next);
+  return next;
+}
+
+export function buildCard(self: Self, home = homeSeeds()): Card {
+  const tp = tokens("p", self.phone).token;
+  const roll = currentRoll();
+  return {
+    handle: normHandle(self.handle),
+    displayName: self.displayName.slice(0, 40),
+    xPub: self.xPub,
+    kemPub: self.kemPub,
+    edPub: self.edPub,
+    roll,
+    tp,
+    rollSig2: signRoll2(self.edSecret, tp, roll, self.xPub, self.kemPub),
+    home: home.slice(0, 3),
+  };
+}
+
+export function commitmentOf(xPub: string, kemPub: string, edPub: string): string {
+  return bytesToHex(sha256(utf8ToBytes(`${xPub}|${kemPub}|${edPub}`)));
+}
+
+// ---------------------------------------------------------- the container's key
+
+const nodeKeys = new Map<string, string>();
+
+async function nodePubOf(dest: string): Promise<string> {
+  const known = nodeKeys.get(dest);
+  if (known) return known;
+  const reply = (await ask(dest, "GET", "/v1/card")) as { edPub?: unknown };
+  if (!isHex(reply.edPub, 32)) throw new TransportError("bad-reply", "That container did not give a key.");
+  nodeKeys.set(dest, reply.edPub as string);
+  return reply.edPub as string;
+}
+
+// --------------------------------------------------------------- publishing
+
+export type PutBody = Record<string, unknown>;
+
+export function buildPut(self: Self, listed: boolean, nodePub: string, ts = Date.now(), prev?: { edPub: string; sig: string }, home = homeSeeds()): PutBody {
+  const h = tokens("h", self.handle);
+  const p = tokens("p", self.phone);
+  const secret = sha256(hexToBytes(self.edSecret));
+  try {
+    const commitment = commit(self.phone, self.handle, secret);
+    const context = lines.proofContext(h.token, p.token, ts, nodePub);
+    const proof = prove(secret, commitment, context);
+    const card = buildCard(self, home);
+    const r: Record<string, unknown> = { th: h.token, tp: p.token, commitment, proof, context, edPub: self.edPub, listed, ts };
+    if (listed) r.card = card;
+    else {
+      r.sealH = seal(h.sealKey, canon(card));
+      r.sealP = seal(p.sealKey, canon(card));
+    }
+    const sig = bytesToHex(ed25519.sign(utf8ToBytes(lines.discover(r as never)), hexToBytes(self.edSecret)));
+    return { mode: "put", ...r, sig, ...(prev ? { prev } : {}) };
+  } finally {
+    secret.fill(0);
+  }
+}
+
+export type Outcome = { reached: number; asked: number; error?: string };
+
+async function everywhere(dests: string[], run: (dest: string) => Promise<unknown>): Promise<Outcome> {
+  if (dests.length === 0) return { reached: 0, asked: 0, error: "There is no container configured. Add one on the Node screen." };
+  const rows = await Promise.allSettled(dests.map(run));
+  const bad = rows.find((row): row is PromiseRejectedResult => row.status === "rejected");
+  return { reached: rows.filter((row) => row.status === "fulfilled").length, asked: dests.length, error: bad ? String((bad.reason as Error)?.message ?? bad.reason) : undefined };
+}
+
+/** Makes this phone findable (listed) or reachable only by its exact handle or number (private). */
+export function publish(self: Self, listed: boolean, prev?: { edPub: string; sig: string }): Promise<Outcome> {
+  return everywhere(homeSeeds(), async (dest) => ask(dest, "POST", "/v1/discover", buildPut(self, listed, await nodePubOf(dest), Date.now(), prev)));
+}
+
+export type BeatResult = Outcome & { republish: boolean };
+
+export async function beat(self: Self): Promise<BeatResult> {
+  let republish = false;
+  const out = await everywhere(homeSeeds(), async (dest) => {
+    const ts = Date.now();
+    try {
+      return await ask(dest, "POST", "/v1/discover", { mode: "beat", edPub: self.edPub, ts, sig: bytesToHex(ed25519.sign(utf8ToBytes(lines.beat(self.edPub, ts)), hexToBytes(self.edSecret))) });
+    } catch (err) {
+      if (err instanceof Error && /Publish first/i.test(err.message)) republish = true;
+      throw err;
+    }
+  });
+  return { ...out, republish };
+}
+
+export function withdraw(self: Self): Promise<Outcome> {
+  return everywhere(homeSeeds(), (dest) => {
+    const ts = Date.now();
+    return ask(dest, "POST", "/v1/discover", { mode: "drop", edPub: self.edPub, ts, sig: bytesToHex(ed25519.sign(utf8ToBytes(lines.drop(self.edPub, ts)), hexToBytes(self.edSecret))) });
+  });
+}
+
+// ---------------------------------------------------------------- reading
+
+type Expect = { th?: string; tp?: string; handle?: string; seal?: { key: Uint8Array; which: "sealH" | "sealP" } };
+
+const isCard = (v: unknown): v is Card =>
+  isRecord(v) &&
+  typeof v.handle === "string" &&
+  typeof v.displayName === "string" &&
+  isHex(v.xPub, 32) &&
+  typeof v.kemPub === "string" &&
+  /^[0-9a-f]{2,6000}$/.test(v.kemPub) &&
+  isHex(v.edPub, 32) &&
+  isHex(v.tp, 32) &&
+  isHex(v.rollSig2, 64) &&
+  typeof v.roll === "number" &&
+  Array.isArray(v.home);
+
+/** Checks a record the way the container does and then some: signature, proof, binding, card, roll. Null means "do not trust it". */
+export function openRecord(rec: unknown, nodePub: string, expect: Expect = {}): Omit<Found, "exact"> | null {
+  try {
+    if (!isRecord(rec) || !isHex(rec.edPub, 32) || !isHex(rec.th, 32) || !isHex(rec.tp, 32)) return null;
+    if (expect.th && rec.th !== expect.th) return null;
+    if (expect.tp && rec.tp !== expect.tp) return null;
+    const listed = rec.listed === true;
+    const r = { th: rec.th as string, tp: rec.tp as string, commitment: String(rec.commitment), edPub: rec.edPub as string, listed, ts: Number(rec.ts), sealH: rec.sealH as string | undefined, sealP: rec.sealP as string | undefined, card: rec.card };
+    if (!ed25519.verify(hexToBytes(String(rec.sig)), utf8ToBytes(lines.discover(r as never)), hexToBytes(r.edPub))) return null;
+    const context = lines.proofContext(r.th, r.tp, r.ts, nodePub);
+    if (rec.context !== context || !verify(r.commitment, context, String(rec.proof))) return null;
+    let card: unknown;
+    if (listed) card = rec.card;
+    else {
+      if (!expect.seal || typeof rec[expect.seal.which] !== "string") return null;
+      card = JSON.parse(unseal(expect.seal.key, rec[expect.seal.which] as string));
+    }
+    if (!isCard(card) || card.edPub !== r.edPub || card.tp !== r.tp) return null;
+    if (!verifyRoll2(card.edPub, card.tp, card.roll, card.xPub, card.kemPub, card.rollSig2)) return null;
+    if (expect.handle && normHandle(card.handle) !== expect.handle) return null;
+    return { card, listed, online: rec.online === true, ageMs: Number(rec.ageMs) || 0 };
+  } catch {
+    return null;
+  }
+}
+
+const PHONE_LIKE = /^[\d\s()+.-]{10,}$/;
+const HANDLE_LIKE = /^@?[a-z][a-z0-9-]{2,20}$/i;
+
+export type FindResult = { found: Found[]; asked: number; reached: number; error?: string };
+
+/** Exact lookup by @handle or phone number, plus a name search over everyone who chose to be listed. */
+export async function find(text: string, options: { max?: number } = {}): Promise<FindResult> {
+  const q = text.trim();
+  const digits = q.replace(/\D/g, "");
+  const phoneLike = PHONE_LIKE.test(q) && digits.length >= 10 && digits.length <= 15;
+  const kind: "h" | "p" | null = phoneLike ? "p" : HANDLE_LIKE.test(q) ? "h" : null;
+  const order = queryOrder(q || "roster");
+  if (order.length === 0) return { found: [], asked: 0, reached: 0, error: "There is no container configured. Add one on the Node screen." };
+  const dests = order.slice(0, 3);
+  const found = new Map<string, Found>();
+  let reached = 0;
+  let error: string | undefined;
+
+  const take = (rows: Omit<Found, "exact">[], exact: boolean) => {
+    for (const row of rows) {
+      const prior = found.get(row.card.edPub);
+      if (!prior || (exact && !prior.exact) || (row.card.roll > prior.card.roll)) found.set(row.card.edPub, { ...row, exact });
+    }
+  };
+
+  const exact = kind
+    ? Promise.allSettled(
+        dests.slice(0, 2).map(async (dest) => {
+          const t = kind === "p" ? tokens("p", digits) : tokens("h", q);
+          const reply = (await ask(dest, "POST", "/v1/discover", { mode: "find", ...(kind === "p" ? { tp: t.token } : { th: t.token }) })) as { records?: unknown[] };
+          const nodePub = await nodePubOf(dest);
+          const expect: Expect = kind === "p" ? { tp: t.token, seal: { key: t.sealKey, which: "sealP" } } : { th: t.token, handle: normHandle(q), seal: { key: t.sealKey, which: "sealH" } };
+          reached += 1;
+          take((reply.records ?? []).map((rec) => openRecord(rec, nodePub, expect)).filter((x): x is NonNullable<typeof x> => x !== null), true);
+        }),
+      )
+    : Promise.resolve([]);
+
+  const byName =
+    !phoneLike && q.length >= 2
+      ? (async () => {
+          const dest = dests[0] as string;
+          const roster = (await ask(dest, "POST", "/v1/discover", { mode: "roster", q: normHandle(q), all: true, limit: options.max ?? 8 })) as { people?: Summary[] };
+          const nodePub = await nodePubOf(dest);
+          reached += 1;
+          const resolved = await Promise.allSettled(
+            (roster.people ?? []).slice(0, options.max ?? 8).map(async (person) => {
+              const reply = (await ask(dest, "POST", "/v1/discover", { mode: "find", ed: person.edPub })) as { records?: unknown[] };
+              return (reply.records ?? []).map((rec) => openRecord(rec, nodePub)).filter((x): x is NonNullable<typeof x> => x !== null);
+            }),
+          );
+          for (const row of resolved) if (row.status === "fulfilled") take(row.value, false);
+        })()
+      : Promise.resolve();
+
+  const [a, b] = await Promise.allSettled([exact, byName]);
+  for (const row of [a, b]) if (row.status === "rejected") error = String((row.reason as Error)?.message ?? row.reason);
+  if (a.status === "fulfilled" && Array.isArray(a.value)) for (const r of a.value) if (r.status === "rejected") error = String((r.reason as Error)?.message ?? r.reason);
+  const list = [...found.values()].sort((x, y) => Number(y.exact) - Number(x.exact) || Number(y.online) - Number(x.online) || x.ageMs - y.ageMs);
+  return { found: list, asked: dests.length, reached, error: list.length === 0 ? error : undefined };
+}
+
+/** Everyone currently online who chose to be listed, newest first. For the browse list. */
+export async function onlineRoster(cursor = 0, limit = 50): Promise<{ people: Summary[]; next: number | null; reached: number; error?: string }> {
+  const dests = queryOrder("roster").slice(0, 2);
+  if (dests.length === 0) return { people: [], next: null, reached: 0, error: "There is no container configured. Add one on the Node screen." };
+  const rows = await Promise.allSettled(dests.map((dest) => ask(dest, "POST", "/v1/discover", { mode: "roster", cursor, limit }) as Promise<{ people?: Summary[]; next?: number | null }>));
+  const merged = new Map<string, Summary>();
+  let next: number | null = null;
+  let reached = 0;
+  let error: string | undefined;
+  for (const row of rows) {
+    if (row.status === "rejected") {
+      error = String((row.reason as Error)?.message ?? row.reason);
+      continue;
+    }
+    reached += 1;
+    if (row.value.next != null) next = Math.max(next ?? 0, row.value.next);
+    for (const person of row.value.people ?? []) {
+      const prior = merged.get(person.edPub);
+      if (!prior || person.ageMs < prior.ageMs) merged.set(person.edPub, person);
+    }
+  }
+  return { people: [...merged.values()].sort((a, b) => a.ageMs - b.ageMs), next, reached, error: reached ? undefined : error };
+}
+
+// ------------------------------------------------------------ known cards
+
+const isCardMap = (v: unknown): v is Record<string, Card & { at: number }> => isRecord(v) && Object.values(v).every((x) => isCard(x));
+
+/** Who we can write to: filled by search results and by accepted introductions. Bounded. */
+export function rememberCard(card: Card): void {
+  const map = keepRead<Record<string, Card & { at: number }>>(CARDS_KEY, {}, isCardMap);
+  map[`${card.handle}@flyingtomato`] = { ...card, at: Date.now() };
+  const keys = Object.keys(map);
+  if (keys.length > 500) {
+    keys.sort((a, b) => (map[a]?.at ?? 0) - (map[b]?.at ?? 0));
+    for (const k of keys.slice(0, keys.length - 500)) delete map[k];
+  }
+  keepWrite(CARDS_KEY, map);
+}
+
+export function cardFor(address: string): Card | null {
+  const map = keepRead<Record<string, Card & { at: number }>>(CARDS_KEY, {}, isCardMap);
+  return map[address] ?? null;
+}
