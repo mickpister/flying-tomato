@@ -50,6 +50,9 @@ export const lines: {
   supersede(th: string, tp: string, oldEd: string, newEd: string, ts: number): string;
   proofContext(th: string, tp: string, ts: number, nodePub: string): string;
   site(name: string, bodyHashHex: string, edPub: string, ts: number): string;
+  capability(nodePub: string, owner: string, scope: string, method: string, routePath: string, bodyHashHex: string, exp: number, nonce: string): string;
 };
 export function childOf(edPub: string): string;
 export function cardBindingsOk(card: unknown): boolean;
+export const RSAC: { info: string; scopes: string[]; maxTtlMs: number; ttlMs: number };
+export function capabilityBodyHash(body: Record<string, unknown>): string;
