@@ -786,6 +786,11 @@ export function bindIdentity(self: Self, keys: Pick<SelfKeys, "xSecret" | "kemSe
   setPresent(true);
 }
 
+/** The signed-in identity as a card would carry it now (with the direct address when on), or null when signed out. */
+export function boundSelf(): Self | null {
+  return bound ? liveSelf(bound.self) : null;
+}
+
 export function unbindIdentity(): void {
   bound = null;
   setPresent(false);

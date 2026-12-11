@@ -50,6 +50,38 @@ export const lines: {
   supersede(th: string, tp: string, oldEd: string, newEd: string, ts: number): string;
   proofContext(th: string, tp: string, ts: number, nodePub: string): string;
   site(name: string, bodyHashHex: string, edPub: string, ts: number): string;
+  name(b: NameBinding | Omit<NameBinding, "sig">): string;
+  nameContext(token: string, ts: number, nodePub: string): string;
+  born(nodePub: string, at: number): string;
+  nameSeen(id: string, nodePub: string, born: number, at: number): string;
 };
 export function childOf(edPub: string): string;
 export function cardBindingsOk(card: unknown): boolean;
+export const NAMES: { perNode: number; losersKept: number; cacheMax: number; cacheFreshMs: number };
+export type NameBinding = {
+  v: 1;
+  token: string;
+  edPub: string;
+  child: string;
+  commitment: string;
+  proof: string;
+  context: string;
+  seal: string;
+  ts: number;
+  sig: string;
+};
+export type NameSeen = { node: string; born: number; at: number; sig: string };
+export type NameRecord = { kind: "name"; body: NameBinding; seen: NameSeen };
+export function parseDins(text: unknown): { name: string; path: string } | null;
+export function normName(value: unknown): string;
+export function nameTokenAndSeal(value: string): { token: string; sealKey: Uint8Array };
+export function nameBinding(body: unknown): NameBinding;
+export function nameRecordId(binding: unknown): string;
+export function nameBindingFault(
+  b: unknown,
+  verifySig: (line: string, sig: string, pub: string) => boolean,
+  verifyProof: (commitment: string, context: string, proof: string) => boolean,
+): string;
+export function nameProofNode(b: unknown): string;
+export function nameSeenOk(record: { body: unknown; seen: unknown }, verifySig: (line: string, sig: string, pub: string) => boolean, now?: number): boolean;
+export function nameWins(a: NameRecord, b: NameRecord): boolean;

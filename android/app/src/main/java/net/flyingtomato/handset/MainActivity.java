@@ -138,7 +138,7 @@ public class MainActivity extends Activity {
                             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                             return true;
                         }
-                        if (url.startsWith("flyingtomato:")) {
+                        if (url.startsWith("flyingtomato:") || url.regionMatches(true, 0, "dins:", 0, 5)) {
                             deliverLink(url);
                             return true;
                         }
