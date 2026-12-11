@@ -89,7 +89,7 @@
     {
       "id": "P9",
       "name": "One invite opens every channel; mutual cross-signed certificates in a persistent keyring; bandwidth-adaptive transfer with no fixed caps",
-      "status": "pending (directive 8)"
+      "status": "partial: cross-signed keyring, one-invite channels, streams for calls and files, ack-paced transfer done; see WORKPLAN.json"
     }
   ],
   "changes": [
@@ -109,5 +109,6 @@
     "Streams between two routers were not exercised here: an offline i2pd cannot reach its own lease sets. Session creation, key layout and accept semantics were.",
     "Large files are capped at 1 MB and travel in 30 KB parts held in WebView storage; P9 replaces fixed caps with measured throughput and storage."
   ],
-  "next": "P9: cross-signed certificates on accept, keyring persistence (phone vault, optional container copy via /v1/keys), auto-open of all channels after one accepted invite; adaptive part size and concurrency; then RSAC and mirror manifest."
+  "next": "Lowest-numbered open or partial item in WORKPLAN.json.",
+  "workplan": "docs/robustness/WORKPLAN.json (150 items) is the list to follow; SCHEMATIC.md explains it."
 }
