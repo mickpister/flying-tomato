@@ -334,7 +334,7 @@ test("the jitter buffer sizes itself from the measured round trip and the link's
   const late = playout(C.jitter, slow.arrivals, slow.rtt);
   // the sender's 20 ms timer drifts when the machine is busy, so "small" has headroom; the slow link is what matters
   assert.ok(quick.targetMs <= 200, `a fast link keeps a small buffer (${quick.targetMs} ms)`);
-  assert.ok(late.maxTarget >= 0.3 * slow.rtt, `the slow link's buffer (${late.maxTarget} ms) covers 30% of its ${slow.rtt} ms round trip`);
+  assert.ok(late.maxTarget >= Math.round(0.3 * slow.rtt), `the slow link's buffer (${late.maxTarget} ms) covers 30% of its ${slow.rtt} ms round trip`);
   assert.ok(late.maxTarget >= quick.targetMs + 150, `the slow link holds clearly more audio (${late.maxTarget} vs ${quick.targetMs} ms)`);
   const played = late.played + late.concealed;
   assert.ok(played >= 110, `nearly every frame slot was filled (${played})`);

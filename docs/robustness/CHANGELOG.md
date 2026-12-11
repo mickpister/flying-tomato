@@ -78,3 +78,41 @@ Not verified: a real `i2pd`; Java compile of `MainActivity`/`I2pNode`; the commi
 | wallet.dat split | The file alone never opens. The phrase alone rebuilds phrase-derived accounts but not imported keys or the account list, which live only in the file. Tested. |
 
 Verified: phone `npm run test:ft` 45 pass; container `npm test` 22 pass; JUnit 9 pass; API-26 compile shows only the expected guarded sites.
+
+## Release 0.1.0 (versioning baseline)
+
+The app and the container now carry one release number. `protocol.mjs` `VERSION` stays `"0.01"`: it is a wire constant, not a release number.
+
+| File | Change |
+|---|---|
+| `package.json` (both repos) | `"version": "0.1.0"` (was unset). |
+| `android/app/build.gradle.kts` | `versionName` `"0.01"` to `"0.1.0"`, `versionCode` 1 to 2. |
+| `ANCHOR.json` | `"release": "0.1.0"`. |
+| `tests/version.test.mjs` (both repos, new) | Fails if the phone package version, the container package version, the Android `versionName` and the anchor release differ, or if `protocol.mjs` `VERSION` is not `"0.01"`. |
+
+Covers the branch up to phone `74d8300` and container `5c73ec0`.
+
+## Restore, screen lock, workers, READMEs (items 25, 28, 29, 30, 37, 38, 39, 75, 116, 117, 142)
+
+| Area | Change |
+|---|---|
+| `store.ts` | The PIN lock closes the session: keyring, backup key, identity and presence. Wrong PIN tries wait after five (30 s doubling to an hour) with the time on screen. |
+| `pin.ts` | New boxes are Argon2id (t 3, 19 MiB). Older SHA-512 boxes still open and are re-sealed; the fingerprint key is replaced. |
+| `AnchorMaterial.java` (new), `DeviceAnchor.java` | Pure anchor material and hash, tested by JUnit `AnchorTest`. |
+| `offload.ts`, `discovery.worker.ts` (new) | scrypt tokens and the discovery proof run in a worker. Measured stall: 88 ms inline, 6 ms with the worker. |
+| `rollup.ts` | `tokensAsync`, `buildPutAsync`; publish and exact find use them. |
+| READMEs | Container: running notes and the rate-limit table, checked against `server.mjs`. Phone: build, direct reach, optional container, checks. |
+| Tests | `tests/resilience.test.mjs` (restore on a fresh install, screen lock, old box migration), `tests/offload.test.mjs`. |
+
+Verified: phone 51 pass; container 23 pass; JUnit 11 pass; API-26 compile shows only the expected guarded sites.
+
+## Finding people through contacts (items 40, 42, 43)
+
+| Area | Change |
+|---|---|
+| `gossip.ts` (new), `direct.ts` | New FT1 verb `ask` (additive; the native side passes any FT1 verb to the page). A mutual keyring contact may look up a blinded handle or number token. The answer holds only the person's own freshly signed card when they are listed, and listed container records kept whole, which the asker checks itself. One signed hop further, held for two minutes. Opt-in on every phone that answers. |
+| `rollup.ts` | Listed records seen in a search are kept (200 at most, private records never). |
+| `directory.ts` | Search falls back to contacts when containers find nothing. |
+| People screen | "Contacts help" switch with plain wording for both states. |
+| `seeds.ts` | `BOOTSTRAP_SEEDS` still empty: the owner supplies community destinations; a test checks each one parses. |
+| Tests | `tests/gossip.test.mjs` (4): contact of a contact by number and by name with no container, private never passed on, non-contact refused, switch off answers nothing, a bent record refused. |

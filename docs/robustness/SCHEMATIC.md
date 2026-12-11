@@ -52,6 +52,7 @@ This file explains the model. `WORKPLAN.json` holds the 150 numbered items with 
 | receipt | "Delivered" under the bubble | — |
 | delivery problem | "Waiting to send" or "Not sent: reason" under the bubble | Send now |
 | direct card swap | Notice | Say hello |
+| contact lookup (`FT1 ask`) | Nothing shown; answered only for a mutual contact when Contacts help is on | Switch Contacts help on or off (People) |
 | call offer | Call banner | Answer, hang up |
 | declined | Notice | — |
 

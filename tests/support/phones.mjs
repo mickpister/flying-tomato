@@ -34,6 +34,22 @@ export const CONTAINER = "C".repeat(520);
 fs.writeFileSync(path.join(data, "destination.txt"), CONTAINER);
 export const container = haveNode ? await import(path.join(nodeDir, "server.mjs")) : null;
 
+/** More containers, each with its own data directory and module instance, reached at their own destination. */
+const moreContainers = new Map();
+export async function addContainer(dest) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ft-more-"));
+  fs.writeFileSync(path.join(dir, "destination.txt"), dest);
+  const before = process.env.TOMATO_DATA;
+  process.env.TOMATO_DATA = dir;
+  try {
+    const server = await import(`${path.join(nodeDir, "server.mjs")}?more=${moreContainers.size + 1}`);
+    moreContainers.set(dest, { server, data: dir });
+    return { server, data: dir };
+  } finally {
+    process.env.TOMATO_DATA = before;
+  }
+}
+
 export const phones = [];
 export const net = { latencyMs: 0, dropChunk: null, jitterMs: 0, loss: 0, lossOf: null, seed: 1 };
 /** Containers that take line streams (relayed calls, probes): destination -> { relay, seen }. */
@@ -62,6 +78,9 @@ globalThis.Tomato = {
   i2pStatus: () => JSON.stringify({ b32: active.b32, destination: active.dest, anchored: true, anchorError: "", acceptors: 3, present: active.present, error: "" }),
   i2pPresent: (flag) => {
     active.present = flag;
+  },
+  saveLockKey: (hex) => {
+    active.lockKey = hex;
   },
   i2pAnchor: (priv) => {
     active.anchor = priv;
@@ -166,13 +185,14 @@ globalThis.Tomato = {
       on(prev);
     }, net.latencyMs);
   },
-  dinsAsk(ticket, method, _dest, p, body) {
+  dinsAsk(ticket, method, dest, p, body) {
     const answer = globalThis.__ftDins;
     setImmediate(async () => {
       let text;
       try {
-        if (!container) throw new Error("The container did not answer.");
-        text = JSON.stringify(await container.route(method, new URL(p, "http://x.invalid"), JSON.parse(body || "{}")));
+        const target = moreContainers.get(dest)?.server ?? container;
+        if (!target) throw new Error("The container did not answer.");
+        text = JSON.stringify(await target.route(method, new URL(p, "http://x.invalid"), JSON.parse(body || "{}")));
       } catch (err) {
         text = JSON.stringify({ error: err.message });
       }

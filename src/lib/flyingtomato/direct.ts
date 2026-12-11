@@ -10,6 +10,7 @@
  *   FT1 card <signed card> → FT1 card <signed card> | FT1 away   both phones learn each other's keys in one round trip
  *   FT1 wire <wire item>   → FT1 accepted | FT1 refused          a sealed note or mail drop, the same item a mailbox carries
  *   FT1 stream <hello>     → FT1 stream-ok | FT1 refused         keeps the stream open for a call or a file (stream.ts)
+ *   FT1 ask <signed ask>   → FT1 found <answer> | FT1 refused    a mutual contact looks someone up (gossip.ts, opt-in)
  *
  * Nothing here opens a socket. The bridge does, through the phone's own I2P router.
  */
@@ -123,6 +124,8 @@ export type Handlers = {
   card(raw: unknown): string | null;
   /** A stream request with the id the native side gave it. True keeps the stream open. */
   stream?(raw: unknown, id: string): boolean;
+  /** A signed lookup from a contact. The answer body, or null to refuse. */
+  ask?(raw: unknown): string | null;
 };
 
 const json = (text: string): unknown => {
@@ -153,6 +156,11 @@ export function answerLine(line: string, h: Handlers, streamId = ""): string {
       }
       case "wire":
         return h.wire(json(body)) ? "FT1 accepted" : "FT1 refused";
+      case "ask": {
+        if (!h.present()) return "FT1 away";
+        const found = h.ask?.(json(body));
+        return found ? `FT1 found ${found}` : "FT1 refused";
+      }
       case "stream":
         if (!h.present()) return "FT1 away";
         return streamId && h.stream?.(json(body), streamId) ? "FT1 stream-ok" : "FT1 refused";

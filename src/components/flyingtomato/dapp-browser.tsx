@@ -1,13 +1,34 @@
-import { useState, type FormEvent } from "react";
+import { useCallback, useState, type FormEvent } from "react";
+import { parseDins } from "@/lib/flyingtomato/names";
+import { useFlyingTomato } from "@/lib/flyingtomato/store";
+import { DinsVisit } from "./names-view";
 import { Button, Card } from "./ui";
 
 export function DappBrowser() {
   const [draft, setDraft] = useState("");
   const [loaded, setLoaded] = useState("");
   const [refused, setRefused] = useState(false);
+  const [dins, setDins] = useState("");
+  const toPerson = useCallback((query: string) => {
+    try {
+      sessionStorage.setItem("tomato.search", query);
+    } catch {
+      // the People screen still gets the event below
+    }
+    window.dispatchEvent(new CustomEvent("tomato-search", { detail: query }));
+    useFlyingTomato.getState().setView("discover");
+  }, []);
 
   function open(event: FormEvent) {
     event.preventDefault();
+    if (parseDins(draft)) {
+      // A dins name resolves through this phone's own containers over I2P, never through a web request.
+      setRefused(false);
+      setLoaded("");
+      setDins(draft.trim());
+      return;
+    }
+    setDins("");
     const next = httpsOnly(draft);
     if (!next) {
       setRefused(true);
@@ -34,20 +55,25 @@ export function DappBrowser() {
           <input
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
-            type="url"
+            type="text"
             inputMode="url"
             enterKeyHint="go"
             autoCapitalize="off"
             autoCorrect="off"
             spellCheck={false}
-            placeholder="https://"
+            placeholder="https:// or dins://name.tomato"
             aria-label="URL"
             className="min-h-12 min-w-0 flex-1 rounded-xl border border-line bg-bg px-3 text-base text-fg outline-none"
           />
           <Button type="submit">Go</Button>
         </form>
-        {refused ? <p className="mt-2 text-sm text-clay">Only https sites open here.</p> : null}
+        {refused ? <p className="mt-2 text-sm text-clay">Only https sites and dins://name.tomato addresses open here.</p> : null}
       </Card>
+      {dins ? (
+        <Card>
+          <DinsVisit address={dins} onPerson={toPerson} />
+        </Card>
+      ) : null}
       {loaded && loaded !== "phone" ? (
         <iframe
           title="Site"

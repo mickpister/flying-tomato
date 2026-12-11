@@ -41,12 +41,13 @@ import { anchorAddress } from "./direct";
 import { i2pInfo, i2pKeysFrom } from "./i2pkey";
 import { keepRead } from "./keep";
 import { BACKUP_INFO, bindBackupKey, unbindBackupKey } from "./backup";
+import { RSAC_INFO, bindRsacKey, unbindRsacKey } from "./rsac";
 import { KEYRING_INFO, acceptCertOfMe, bindKeyring, entryFor, signContact, unbindKeyring } from "./keyring";
 import { cardFor } from "./rollup";
 import { isFileRef, openFile, type FileRef } from "./files";
 import { deriveRecord, importRecord, openWalletDat, sealWalletDat, sendNative, type PaymentProof, type WalletHistory } from "./wallets";
 import { rebindThisPhone, assertExportOnPhone, assertLocalVault } from "./vault";
-import { hasPinBox, openPinBox, openPinKey, savePinBox, type PinVerifier } from "./pin";
+import { hasPinBox, openPinBox, openPinKey, pinBoxIsOld, pinWaitMs, savePinBox, type PinVerifier } from "./pin";
 import { openRatchet, sealRatchet } from "./ratchet";
 import type {
   AuditEvent,
@@ -382,6 +383,7 @@ function closeSession() {
   sessionOpenFor = "";
   unbindKeyring();
   unbindBackupKey();
+  unbindRsacKey();
   unbindIdentity();
 }
 
@@ -450,6 +452,10 @@ function announceSecrets(secrets: SessionSecrets) {
     const backupKey = childBytes(secrets.mnemonic, secrets.keyring, BACKUP_INFO);
     bindBackupKey(backupKey);
     backupKey.fill(0);
+    // The owner key for the person's own container (RSAC). Only its public half ever leaves the phone.
+    const rsacKey = childBytes(secrets.mnemonic, secrets.keyring, RSAC_INFO);
+    bindRsacKey(rsacKey);
+    rsacKey.fill(0);
     // Contacts accepted before the keyring existed are signed into it once, so calls and files reach them too.
     for (const peer of loadMesh().peers) {
       if (!peer.trusted || isLabAddress(peer.address) || !peer.edPub || !peer.xPub || !peer.kemPub || entryFor(peer.address)) continue;
@@ -1599,7 +1605,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     const secrets = get().secrets;
     if (!secrets) throw new Error("The vault is locked.");
     const keyHex = await savePinBox(pin, password, secrets);
-    const native = (window as unknown as { Tomato?: { saveLockKey?: (hex: string) => void } }).Tomato;
+    const native = (globalThis as unknown as { Tomato?: { saveLockKey?: (hex: string) => void } }).Tomato;
     native?.saveLockKey?.(keyHex);
     const dir = loadDirectory();
     dir.pin = { salt: "screen", hash: "v2", fails: 0 };
@@ -1614,6 +1620,8 @@ export const useFlyingTomato = create<State>((set, get) => ({
       return;
     }
     pinHold = secrets;
+    // Locked means locked everywhere: the keyring closes and the phone stops answering pings as present.
+    closeSession();
     set({ phase: "pin", secrets: null, threads: [], activeThread: null, notice: null });
   },
   unlockPin: async (pin, password) => {
@@ -1622,14 +1630,25 @@ export const useFlyingTomato = create<State>((set, get) => ({
       set({ phase: "locked" });
       return;
     }
+    const waitMs = (dir.pin.until ?? 0) - Date.now();
+    if (waitMs > 0) throw new Error(`Too many wrong tries. Try again in ${Math.ceil(waitMs / 1000)} seconds.`);
+    const wasOld = pinBoxIsOld();
     const opened = await openPinBox<SessionSecrets>(pin, password);
     if (!opened) {
       dir.pin.fails += 1;
+      const wait = pinWaitMs(dir.pin.fails);
+      dir.pin.until = wait ? Date.now() + wait : undefined;
       saveDirectory(dir);
-      throw new Error("Wrong PIN or password.");
+      throw new Error(wait ? `Wrong PIN or password. Try again in ${Math.ceil(wait / 1000)} seconds.` : "Wrong PIN or password.");
     }
     dir.pin.fails = 0;
+    dir.pin.until = undefined;
     saveDirectory(dir);
+    if (wasOld) {
+      // Re-seal an older box with the stretched key, and hand the fingerprint unlock the new key.
+      const keyHex = await savePinBox(pin, password, opened);
+      (globalThis as unknown as { Tomato?: { saveLockKey?: (hex: string) => void } }).Tomato?.saveLockKey?.(keyHex);
+    }
     const secrets = opened;
     pinHold = opened;
     const mesh = loadMesh();

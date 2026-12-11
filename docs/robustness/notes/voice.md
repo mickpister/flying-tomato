@@ -57,8 +57,9 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   `Stream.ping()` / `Stream.rtt` in stream.ts, `jitter.ts`, `callstatus.ts`.
 - directory.ts: `callStatus`, `callStatuses`, `subscribeCallStatus`, `clearCallStatus`, `placeGroupCall`,
   `groupMembers`, `callRtt`, `pollCalls`. `CallPacket` gains optional `group`, `members`, `via`, `prefer`.
-- Container: `relay.mjs` (`Relay`, `slotsFor`, `costOf`, `FULL`, `TOO_MANY`); server.mjs exports `relay` and
-  `serveLines`. Agent "network": a phone using a container as a relay for other traffic can reuse the same
+- Container: `relay.mjs` (`Relay`, `slotsFor`, `costOf`, `FULL`, `TOO_MANY`); server.mjs exports `voiceRelay` and
+  `serveLines`. `voiceRelay` is the call relay on SAM line streams; it is separate from agent "network"'s
+  `POST /v1/mailbox` mode `relay`, which delivers single signed wire items. Agent "network": a phone using a container as a relay for other traffic can reuse the same
   `FT1 stream {"v":1,"relay":...}` hello and `Relay.accept(first, peer)`; add a new `relay` value rather than a route.
 - Test support: phones.mjs `relays` (destination -> { relay, seen }) lets a test put a `Relay` behind a container
   destination; `net.jitterMs`, `net.loss`, `net.lossOf`, `net.seed` add ordered jitter and seeded loss to streams.

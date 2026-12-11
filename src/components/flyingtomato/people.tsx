@@ -5,8 +5,11 @@ import { DISCOVERY } from "@/lib/flyingtomato/contract.mjs";
 import { cardFor } from "@/lib/flyingtomato/rollup";
 import { onlineRoster, type Summary } from "@/lib/flyingtomato/rollup";
 import { isOnline, isPrivate, readAnnouncements, readBlocked, setBlocked, setPrivate, subscribePresence } from "@/lib/flyingtomato/presence";
+import { gossipEnabled, setGossipEnabled } from "@/lib/flyingtomato/gossip";
 import { formatPhone, readBook } from "@/lib/flyingtomato/phonebook";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
+import { parseDins } from "@/lib/flyingtomato/names";
+import { DinsAnswer } from "./names-view";
 
 function inviteText(handle: string, phone: string, link: string) {
   const number = phone ? formatPhone(phone) : "the number in the link";
@@ -105,6 +108,7 @@ export function PeopleSearch() {
   const setRoster = useFlyingTomato((s) => s.setRoster);
   const pulse = useFlyingTomato((s) => s.pulse);
   const [hidden, setHidden] = useState(() => isPrivate());
+  const [helping, setHelping] = useState(() => gossipEnabled());
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<PresenceHit[]>([]);
   const [looking, setLooking] = useState(false);
@@ -201,7 +205,7 @@ export function PeopleSearch() {
 
   useEffect(() => {
     const needle = query.trim();
-    if (needle.length < 2) {
+    if (needle.length < 2 || parseDins(needle)) {
       setFound([]);
       return;
     }
@@ -294,6 +298,19 @@ export function PeopleSearch() {
           type="button"
           className="min-h-10 rounded-full bg-raised px-4 text-sm text-fg"
           onClick={() => {
+            const next = !helping;
+            setHelping(next);
+            setGossipEnabled(next);
+          }}
+        >
+          {helping
+            ? "Contacts help: your signed contacts can look people up through you, and you through them"
+            : "Contacts help is off: only containers find people"}
+        </button>
+        <button
+          type="button"
+          className="min-h-10 rounded-full bg-raised px-4 text-sm text-fg"
+          onClick={() => {
             const native = nativeBridge();
             if (native?.pickContact) native.pickContact(note);
             else window.location.href = `sms:?body=${encodeURIComponent(note)}`;
@@ -319,7 +336,7 @@ export function PeopleSearch() {
           value={query}
           autoCapitalize="none"
           autoCorrect="off"
-          placeholder="Name, phone, or @name"
+          placeholder="Name, phone, @name, or dins://name.tomato"
           onChange={(event) => setQuery(event.target.value)}
           className="min-h-12 w-full rounded-xl border border-line bg-bg px-3 text-base text-fg outline-none"
         />
@@ -327,7 +344,8 @@ export function PeopleSearch() {
       <p className="mt-1 text-xs text-muted">
         {looking ? "Looking on the network." : "An @name only shows who is online. Saying hello is not a key exchange."}
       </p>
-      {query.trim().length >= 2 ? (
+      {parseDins(query) ? <DinsAnswer query={query.trim()} /> : null}
+      {query.trim().length >= 2 && !parseDins(query) ? (
         <ul className="mt-2 grid gap-1">
           {found.length === 0 && !looking ? <li className="text-sm text-muted">Nobody online with that name.</li> : null}
           {found.map((hit) => (

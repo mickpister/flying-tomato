@@ -6,6 +6,8 @@ import { addSeed, removeSeed, readSeeds } from "@/lib/flyingtomato/seeds";
 import { VERSION } from "@/lib/flyingtomato/node-link";
 import { BandwidthCard } from "./bandwidth-card";
 import { DirectCard } from "./direct-card";
+import { RsacPanel } from "./rsac-panel";
+import { NodeNetwork } from "./node-network";
 import { Button, Card } from "./ui";
 
 type Status = { online?: boolean; budget?: number; used?: number; files?: number; dest?: string; at?: number; error?: string; bytes?: number; data?: string };
@@ -99,6 +101,8 @@ export function SeedAdmin() {
         ) : null}
         {note ? <p className="mt-2 text-sm text-muted">{note}</p> : null}
       </Card>
+      <RsacPanel dest={dest} token={token} />
+      <NodeNetwork dest={dest} token={token} />
       <Card>
         <h2 className="text-base text-fg">Finding people</h2>
         <p className="mt-1 text-sm text-muted">

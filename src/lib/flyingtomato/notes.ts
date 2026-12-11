@@ -23,6 +23,7 @@ import { LIMITS, canon, isHex, lines, minePow } from "./contract.mjs";
 import { isArrayOf, isRecord, keepRead, keepWrite } from "./keep.ts";
 import { canSayDirect, directEnabled, sayDirect } from "./direct.ts";
 import { homeSeeds } from "./seeds.ts";
+import { relayWire } from "./fullnode.ts";
 import { readCell, recover, stripe } from "./swarmcore.mjs";
 import { TransportError, ask, query } from "./transport.ts";
 
@@ -74,7 +75,7 @@ function verifiedWire(raw: unknown, self: Pick<SelfKeys, "edPub">): Record<strin
   }
 }
 
-export type SendResult = { posted: number; asked: number; direct?: boolean; error?: string };
+export type SendResult = { posted: number; asked: number; direct?: boolean; relayed?: "direct" | "mailbox"; error?: string };
 
 /** The signed wire item, exactly as a mailbox or a direct stream carries it. */
 export function wireFor(self: SelfKeys, peer: Peer, kind: "n" | "d", payload: string, sealer: Sealer): string {
@@ -118,6 +119,11 @@ export async function send(self: SelfKeys, peer: Peer, kind: "n" | "d", payload:
   const text = wireFor(self, peer, kind, payload, sealer);
   const direct = await sendDirect(peer, text);
   if (direct.ok) return { posted: 1, asked: 1, direct: true };
+  // This phone could not reach that phone. Its own containers, if any answer, may: they carry the same signed item.
+  if (peer.direct) {
+    const via = await relayWire(text, peer);
+    if (via) return { posted: 1, asked: 1, direct: false, relayed: via.how };
+  }
   const cells = stripe(utf8ToBytes(text));
   const dests = peer.home.slice(0, 3);
   if (dests.length === 0) {
@@ -130,6 +136,11 @@ export async function send(self: SelfKeys, peer: Peer, kind: "n" | "d", payload:
     }),
   );
   const bad = rows.find((row): row is PromiseRejectedResult => row.status === "rejected");
+  if (!rows.some((row) => row.status === "fulfilled") && !peer.direct) {
+    // None of their containers answered this phone; one of ours may still reach them.
+    const via = await relayWire(text, peer);
+    if (via) return { posted: 1, asked: dests.length, direct: false, relayed: via.how };
+  }
   return { posted: rows.filter((row) => row.status === "fulfilled").length, asked: dests.length, direct: false, error: bad ? String((bad.reason as Error)?.message ?? bad.reason) : undefined };
 }
 

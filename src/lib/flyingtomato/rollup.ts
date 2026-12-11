@@ -20,6 +20,7 @@ import { signRoll2, verifyRoll2 } from "./keyroll.ts";
 import { isDestination } from "./i2pkey.ts";
 import { homeSeeds, queryOrder } from "./seeds.ts";
 import { ask, query, TransportError } from "./transport.ts";
+import { proveOff, tokensOff } from "./offload.ts";
 import { commit, prove, verify } from "./zkroll.ts";
 
 export type Self = {
@@ -59,6 +60,7 @@ export type Found = { card: Card; listed: boolean; online: boolean; ageMs: numbe
 export type Summary = { edPub: string; handle: string; displayName: string; ageMs: number; online: boolean };
 
 const ROLL_KEY = "flyingtomato.roll.v1";
+const LISTED_KEY = "flyingtomato.listedrecords.v1";
 const CARDS_KEY = "flyingtomato.cards.v1";
 
 // ---------------------------------------------------------------- tokens
@@ -76,6 +78,17 @@ export function tokens(kind: "h" | "p", value: string): Tokens {
     memo.set(key, row);
   }
   return row;
+}
+
+/** The same tokens, derived off the main thread and kept for the session. */
+export async function tokensAsync(kind: "h" | "p", value: string): Promise<Tokens> {
+  const key = `${kind}|${kind === "h" ? normHandle(value) : normPhone(value)}`;
+  const known = memo.get(key);
+  if (known) return known;
+  const row = await tokensOff(kind, value);
+  if (memo.size > 32) memo.clear();
+  memo.set(key, row as Tokens);
+  return row as Tokens;
 }
 
 export function currentRoll(): number {
@@ -130,25 +143,41 @@ async function nodePubOf(dest: string): Promise<string> {
 export type PutBody = Record<string, unknown>;
 
 export function buildPut(self: Self, listed: boolean, nodePub: string, ts = Date.now(), prev?: { edPub: string; sig: string }, home = homeSeeds()): PutBody {
-  const h = tokens("h", self.handle);
-  const p = tokens("p", self.phone);
+  const secret = sha256(hexToBytes(self.edSecret));
+  try {
+    const commitment = commit(self.phone, self.handle, secret);
+    const context = lines.proofContext(tokens("h", self.handle).token, tokens("p", self.phone).token, ts, nodePub);
+    return assemblePut(self, listed, commitment, context, prove(secret, commitment, context), ts, prev, home);
+  } finally {
+    secret.fill(0);
+  }
+}
+
+/** buildPut with scrypt and the proof done off the main thread; the record it builds checks exactly as buildPut's does. */
+export async function buildPutAsync(self: Self, listed: boolean, nodePub: string, ts = Date.now(), prev?: { edPub: string; sig: string }, home = homeSeeds()): Promise<PutBody> {
+  const [h, p] = await Promise.all([tokensAsync("h", self.handle), tokensAsync("p", self.phone)]);
   const secret = sha256(hexToBytes(self.edSecret));
   try {
     const commitment = commit(self.phone, self.handle, secret);
     const context = lines.proofContext(h.token, p.token, ts, nodePub);
-    const proof = prove(secret, commitment, context);
-    const card = buildCard(self, home);
-    const r: Record<string, unknown> = { th: h.token, tp: p.token, commitment, proof, context, edPub: self.edPub, listed, ts };
-    if (listed) r.card = card;
-    else {
-      r.sealH = seal(h.sealKey, canon(card));
-      r.sealP = seal(p.sealKey, canon(card));
-    }
-    const sig = bytesToHex(ed25519.sign(utf8ToBytes(lines.discover(r as never)), hexToBytes(self.edSecret)));
-    return { mode: "put", ...r, sig, ...(prev ? { prev } : {}) };
+    return assemblePut(self, listed, commitment, context, await proveOff(secret, commitment, context), ts, prev, home);
   } finally {
     secret.fill(0);
   }
+}
+
+function assemblePut(self: Self, listed: boolean, commitment: string, context: string, proof: string, ts: number, prev: { edPub: string; sig: string } | undefined, home: string[]): PutBody {
+  const h = tokens("h", self.handle);
+  const p = tokens("p", self.phone);
+  const card = buildCard(self, home);
+  const r: Record<string, unknown> = { th: h.token, tp: p.token, commitment, proof, context, edPub: self.edPub, listed, ts };
+  if (listed) r.card = card;
+  else {
+    r.sealH = seal(h.sealKey, canon(card));
+    r.sealP = seal(p.sealKey, canon(card));
+  }
+  const sig = bytesToHex(ed25519.sign(utf8ToBytes(lines.discover(r as never)), hexToBytes(self.edSecret)));
+  return { mode: "put", ...r, sig, ...(prev ? { prev } : {}) };
 }
 
 export type Outcome = { reached: number; asked: number; error?: string };
@@ -162,7 +191,7 @@ async function everywhere(dests: string[], run: (dest: string) => Promise<unknow
 
 /** Makes this phone findable (listed) or reachable only by its exact handle or number (private). */
 export function publish(self: Self, listed: boolean, prev?: { edPub: string; sig: string }): Promise<Outcome> {
-  return everywhere(homeSeeds(), async (dest) => ask(dest, "POST", "/v1/discover", buildPut(self, listed, await nodePubOf(dest), Date.now(), prev)));
+  return everywhere(homeSeeds(), async (dest) => ask(dest, "POST", "/v1/discover", await buildPutAsync(self, listed, await nodePubOf(dest), Date.now(), prev)));
 }
 
 export type BeatResult = Outcome & { republish: boolean };
@@ -233,6 +262,24 @@ export function openRecord(rec: unknown, nodePub: string, expect: Expect = {}): 
   }
 }
 
+// ------------------------------------------- listed records this phone has seen
+
+export type SeenRecord = { rec: Record<string, unknown>; nodePub: string; at: number };
+
+/** Listed records only, exactly as a container gave them, so a contact can check them the same way. Private records are never kept. */
+export function listedRecords(): SeenRecord[] {
+  return keepRead<SeenRecord[]>(LISTED_KEY, [], (v): v is SeenRecord[] => Array.isArray(v)).filter((row) => isRecord(row?.rec) && row.rec.listed === true && isHex(row.nodePub, 32));
+}
+
+function keepIfListed<T extends { listed: boolean } | null>(rec: unknown, nodePub: string, opened: T): T {
+  if (!opened || !opened.listed || !isRecord(rec) || rec.listed !== true) return opened;
+  const { online: _o, ageMs: _a, ...plain } = rec as Record<string, unknown>;
+  const rows = listedRecords().filter((row) => row.rec.edPub !== plain.edPub);
+  rows.push({ rec: plain, nodePub, at: Date.now() });
+  keepWrite(LISTED_KEY, rows.slice(-200));
+  return opened;
+}
+
 const PHONE_LIKE = /^[\d\s()+.-]{10,}$/;
 const HANDLE_LIKE = /^@?[a-z][a-z0-9-]{2,20}$/i;
 
@@ -261,12 +308,12 @@ export async function find(text: string, options: { max?: number } = {}): Promis
   const exact = kind
     ? Promise.allSettled(
         dests.slice(0, 2).map(async (dest) => {
-          const t = kind === "p" ? tokens("p", digits) : tokens("h", q);
+          const t = kind === "p" ? await tokensAsync("p", digits) : await tokensAsync("h", q);
           const reply = (await ask(dest, "POST", "/v1/discover", { mode: "find", ...(kind === "p" ? { tp: t.token } : { th: t.token }) })) as { records?: unknown[] };
           const nodePub = await nodePubOf(dest);
           const expect: Expect = kind === "p" ? { tp: t.token, seal: { key: t.sealKey, which: "sealP" } } : { th: t.token, handle: normHandle(q), seal: { key: t.sealKey, which: "sealH" } };
           reached += 1;
-          take((reply.records ?? []).map((rec) => openRecord(rec, nodePub, expect)).filter((x): x is NonNullable<typeof x> => x !== null), true);
+          take((reply.records ?? []).map((rec) => keepIfListed(rec, nodePub, openRecord(rec, nodePub, expect))).filter((x): x is NonNullable<typeof x> => x !== null), true);
         }),
       )
     : Promise.resolve([]);
@@ -281,7 +328,7 @@ export async function find(text: string, options: { max?: number } = {}): Promis
           const resolved = await Promise.allSettled(
             (roster.people ?? []).slice(0, options.max ?? 8).map(async (person) => {
               const reply = (await ask(dest, "POST", "/v1/discover", { mode: "find", ed: person.edPub })) as { records?: unknown[] };
-              return (reply.records ?? []).map((rec) => openRecord(rec, nodePub)).filter((x): x is NonNullable<typeof x> => x !== null);
+              return (reply.records ?? []).map((rec) => keepIfListed(rec, nodePub, openRecord(rec, nodePub))).filter((x): x is NonNullable<typeof x> => x !== null);
             }),
           );
           for (const row of resolved) if (row.status === "fulfilled") take(row.value, false);

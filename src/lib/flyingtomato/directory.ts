@@ -15,6 +15,7 @@ import { homeSeeds } from "./seeds";
 import { TransportError } from "./transport";
 import { beat, buildCard, cardFor, commitmentOf, find, openSignedCard, publish, rememberCard, signCard, type Card, type Outcome, type Self } from "./rollup";
 import { directEnabled, installInbound, myDestination, pingPeer, sayDirect, setPresent, type PingResult } from "./direct";
+import { answerAsk, findViaContacts, gossipEnabled } from "./gossip";
 import { keepRead, keepWrite } from "./keep";
 import { consistent, entries as keyringEntries, entryFor } from "./keyring";
 import { adoptStream, checkHello, openStream, signHello, type Stream } from "./stream";
@@ -767,6 +768,7 @@ installInbound({
     }
     return false;
   },
+  ask: (raw) => answerAsk(raw, bound ? liveSelf(bound.self) : null),
   card: (raw) => {
     if (!bound) return null;
     const card = openSignedCard(raw);
@@ -784,6 +786,11 @@ export function bindIdentity(self: Self, keys: Pick<SelfKeys, "xSecret" | "kemSe
   bound = { self, keys: { edSecret: self.edSecret, edPub: self.edPub, xSecret: keys.xSecret, kemSecret: keys.kemSecret } };
   keepWrite(ME_KEY, self.edPub);
   setPresent(true);
+}
+
+/** The signed-in identity as a card would carry it now (with the direct address when on), or null when signed out. */
+export function boundSelf(): Self | null {
+  return bound ? liveSelf(bound.self) : null;
 }
 
 export function unbindIdentity(): void {
@@ -874,6 +881,19 @@ export async function searchDirectory(query: string): Promise<PresenceHit[]> {
       }
     } catch (err) {
       lastSearch = { error: err instanceof Error ? err.message : "The search did not finish.", asked: 0, reached: 0 };
+    }
+    // No container, or none had them: ask mutual contacts, if this person turned that on.
+    if (hits.length === 0 && bound && gossipEnabled() && (needle.length >= 3 || digits.length >= 10)) {
+      try {
+        for (const card of await findViaContacts(query, liveSelf(bound.self))) {
+          rememberCard(card);
+          const address = `${card.handle}@flyingtomato`;
+          if (!hits.some((item) => item.address === address)) hits.push({ address, handle: card.handle, displayName: card.displayName, at: Date.now(), commitment: commitmentOf(card.xPub, card.kemPub, card.edPub) });
+        }
+        if (hits.length) lastSearch = { asked: lastSearch.asked, reached: lastSearch.reached };
+      } catch {
+        // a contact that does not answer is not an error on this screen
+      }
     }
     for (const card of readBook()) {
       if (!card.address || !card.handle) continue;
