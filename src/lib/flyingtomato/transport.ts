@@ -31,15 +31,41 @@ const scope = (): Scope => globalThis as unknown as Scope;
 const waiting = new Map<string, (text: string) => void>();
 let counter = 0;
 
+const resolver = (ticket: string, text: string) => {
+  const done = waiting.get(ticket);
+  if (!done) return;
+  waiting.delete(ticket);
+  done(text);
+};
+
 function install() {
-  const g = scope();
-  if (g.__ftDins) return;
-  g.__ftDins = (ticket, text) => {
-    const done = waiting.get(ticket);
-    if (!done) return;
-    waiting.delete(ticket);
-    done(text);
-  };
+  scope().__ftDins = resolver;
+}
+
+/**
+ * Starts a bridge call that answers later through window.__ftDins(ticket, text). Shared by container calls and by
+ * phone-to-phone lines, so there is one reply path and one timeout rule.
+ */
+export function ticketCall(start: (ticket: string) => void, timeoutMs: number, late: string): Promise<string> {
+  install();
+  const ticket = `t${(counter += 1)}x${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      waiting.delete(ticket);
+      reject(new TransportError("timeout", late));
+    }, timeoutMs);
+    waiting.set(ticket, (answer) => {
+      clearTimeout(timer);
+      resolve(answer);
+    });
+    try {
+      start(ticket);
+    } catch (err) {
+      clearTimeout(timer);
+      waiting.delete(ticket);
+      reject(err);
+    }
+  });
 }
 
 export function routeKnown(method: string, path: string): boolean {
@@ -73,17 +99,7 @@ async function once(dest: string, method: string, path: string, body: Record<str
   const text = JSON.stringify(method === "GET" ? {} : body);
   const reply = await new Promise<string>((resolve, reject) => {
     if (bridge.dinsAsk) {
-      install();
-      const ticket = `t${(counter += 1)}x${Math.random().toString(36).slice(2, 8)}`;
-      const timer = setTimeout(() => {
-        waiting.delete(ticket);
-        reject(new TransportError("timeout", "The container did not answer in time."));
-      }, timeoutMs);
-      waiting.set(ticket, (answer) => {
-        clearTimeout(timer);
-        resolve(answer);
-      });
-      bridge.dinsAsk(ticket, method, dest.trim(), path, text);
+      ticketCall((ticket) => bridge.dinsAsk!(ticket, method, dest.trim(), path, text), timeoutMs, "The container did not answer in time.").then(resolve, reject);
       return;
     }
     // Older builds only have the synchronous bridge. It blocks the page while it waits, so it is a fallback.

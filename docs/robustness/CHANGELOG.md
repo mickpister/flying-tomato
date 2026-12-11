@@ -40,3 +40,15 @@ Additive. The 26 routes and every shared constant are untouched. New behavior ri
 | Tests | `npm run test:ft` (12) and `npm run typecheck:ft` (0 errors). |
 
 Not verified: a real `i2pd`; Java compile of `MainActivity`/`I2pNode`; the committed `www` bundle was not regenerated.
+
+## P8 (part) — phone first, container optional
+
+| Area | Change |
+|---|---|
+| Phone address | Derived from the recovery phrase (`i2pkey.ts`), handed to the router on unlock (`Tomato.i2pAnchor`), kept in app-private storage. Falls back to a key the phone generated once. Was `TRANSIENT`, and its b32 was hashed from the private key, so invite links never matched the real address. |
+| `I2pNode.java` | Router supervisor with backoff; session rebuilt when lost; three acceptors with a 30 s read deadline (one silent caller used to hold the only acceptor forever); SAM 3.1 (3.0 was negotiated, where `NAME=ME` fails); one-line FT1 protocol answered by the page (`DirectWire.java`); 64 KB lines refused, never cut; 120 lines a minute. |
+| Android 8 to 12 | `transferTo`, `readAllBytes` and `ByteArrayOutputStream.toString(Charset)` are API 33: the router binary copy crashed on most phones. Replaced. Saving a file used `MediaStore.Downloads` (API 29) unguarded: now falls back to the app's own folder. Whole source set compiled against the API 26 framework. |
+| Container `server.mjs` | Accept loop used `SILENT=true` and then waited for a status line that never comes. Now `SILENT=false`, caller line discarded. |
+| `direct.ts`, `notes.ts`, `directory.ts` | Both directions on every phone: ping, signed card swap, wire items. Notes, mail and files go straight to the other phone; a container mailbox is only the fallback. Locked phone keeps sealed items. One signature, one delivery, whichever path. Files over 30 KB in signed parts. Outbox with retry and per-message delivery state. Mail and private-room lines no longer swallow each other. |
+| Screens | Node: Phone to phone card (address, phrase anchor, on/off, new address). People: real online state and a Check that asks the phone itself. Chat bubbles: Sending, Reached their phone, Held by a container, Waiting (Send now), Not sent with the reason. Invite links swap keys directly first. Composer says when a file is too large. |
+| Tests | `tests/direct.test.mjs` (6, three against a real i2pd when one runs), `tests/p2p.test.mjs` (11, two phones, no container), JUnit `WireTest` (7). |

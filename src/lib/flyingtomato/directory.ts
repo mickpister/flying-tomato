@@ -13,8 +13,10 @@ import { pushNews } from "./delivery";
 import { DISCOVERY } from "./contract.mjs";
 import { homeSeeds } from "./seeds";
 import { TransportError } from "./transport";
-import { beat, buildCard, cardFor, commitmentOf, find, publish, rememberCard, type Card, type Outcome, type Self } from "./rollup";
-import { pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
+import { beat, buildCard, cardFor, commitmentOf, find, openSignedCard, publish, rememberCard, signCard, type Card, type Outcome, type Self } from "./rollup";
+import { directEnabled, installInbound, myDestination, pingPeer, sayDirect, setPresent, type PingResult } from "./direct";
+import { keepRead, keepWrite } from "./keep";
+import { acceptDirect, pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
 const PRESENCE_KIND = 30420;
@@ -282,7 +284,12 @@ export async function pullNotes(address: string): Promise<NetNote[]> {
 
 export async function publishDrop(edSecretHex: string, to: string, body: string): Promise<void> {
   if (!legacyClearnet()) {
-    await sendDrop(to, body);
+    assertClear(body);
+    const id = dropIdOf(body);
+    setState(id, { state: "waiting", tries: 0, at: Date.now() });
+    await deliver(id, to, body);
+    const now = deliveryState(id);
+    if (now?.state === "failed") throw new TransportError("refused", now.error ?? "It was not sent.");
     return;
   }
   assertClear(body);
@@ -703,14 +710,57 @@ export function pushCall(packet: CallPacket) {
 
 type Bound = { self: Self; keys: SelfKeys };
 let bound: Bound | null = null;
+/** This phone's public key, kept so a note that arrives while the screen is locked can still be checked and held. */
+const ME_KEY = "flyingtomato.direct.me.v1";
+
+/** The card as it goes out right now: with this phone's own address when direct reach is on. */
+function liveSelf(self: Self): Self {
+  const direct = myDestination();
+  return direct ? { ...self, direct } : { ...self, direct: undefined };
+}
+
+/** Tells the screen something arrived, so it reads at once instead of at the next pulse. */
+function wake(): void {
+  try {
+    globalThis.dispatchEvent?.(new Event("tomato-inbound"));
+  } catch {
+    // no event target outside a page
+  }
+}
+
+// Answers other phones from the moment the page loads, signed in or not.
+installInbound({
+  present: () => bound !== null,
+  wire: (raw) => {
+    const me = bound?.self.edPub ?? keepRead<string>(ME_KEY, "", (v): v is string => typeof v === "string");
+    const kept = acceptDirect(raw, me);
+    if (kept) {
+      lastPump = 0; // read it now rather than after the throttle
+      wake();
+    }
+    return kept;
+  },
+  card: (raw) => {
+    if (!bound) return null;
+    const card = openSignedCard(raw);
+    if (!card || card.edPub === bound.self.edPub) return null;
+    if (!rememberCard(card, { pin: true })) return null;
+    tell(`@${card.handle} swapped keys with you directly.`);
+    wake();
+    return signCard(buildCard(liveSelf(bound.self)), bound.self.edSecret);
+  },
+});
 
 /** Called with the unlocked identity. The directory never keeps the recovery phrase, only what a card and a note need. */
 export function bindIdentity(self: Self, keys: Pick<SelfKeys, "xSecret" | "kemSecret">): void {
   bound = { self, keys: { edSecret: self.edSecret, edPub: self.edPub, xSecret: keys.xSecret, kemSecret: keys.kemSecret } };
+  keepWrite(ME_KEY, self.edPub);
+  setPresent(true);
 }
 
 export function unbindIdentity(): void {
   bound = null;
+  setPresent(false);
   listing = { published: false, listed: null, key: "", lastBeat: 0, lastPublish: 0, busy: false };
   queues.notes.length = 0;
   queues.drops.length = 0;
@@ -742,7 +792,7 @@ export function listingStatus(): { reachable: number; asked: number; listed: boo
 export async function syncListing(listed: boolean): Promise<void> {
   if (!bound || listing.busy) return;
   const now = Date.now();
-  const key = `${listed ? 1 : 0}|${homeSeeds().join(",")}`;
+  const key = `${listed ? 1 : 0}|${homeSeeds().join(",")}|${myDestination()}`;
   const mustPublish = !listing.published || listing.key !== key || now - listing.lastPublish > REPUBLISH_MS;
   const mustBeat = listed && now - listing.lastBeat > DISCOVERY.beatMs;
   if (!mustPublish && !mustBeat) return;
@@ -750,7 +800,7 @@ export async function syncListing(listed: boolean): Promise<void> {
   try {
     let out: Outcome;
     if (mustPublish) {
-      out = await publish(bound.self, listed);
+      out = await publish(liveSelf(bound.self), listed);
       if (out.reached > 0) listing = { ...listing, published: true, listed, key, lastPublish: now, lastBeat: now };
     } else {
       const b = await beat(bound.self);
@@ -818,7 +868,7 @@ export async function searchDirectory(query: string): Promise<PresenceHit[]> {
 
 function peerFor(address: string): Peer | null {
   const card = cardFor(address);
-  if (card) return { edPub: card.edPub, xPub: card.xPub, kemPub: card.kemPub, home: card.home.length ? card.home : homeSeeds() };
+  if (card) return { edPub: card.edPub, xPub: card.xPub, kemPub: card.kemPub, home: card.home.length ? card.home : homeSeeds(), direct: card.direct };
   // Someone already in the phone book or seen on this device: same containers as ours is the best guess.
   const booked = readBook().find((item) => item.address === address);
   if (booked?.edPub && booked.xPub && booked.kemPub) return { edPub: booked.edPub, xPub: booked.xPub, kemPub: booked.kemPub, home: homeSeeds() };
@@ -833,7 +883,15 @@ function tell(text: string) {
   }
 }
 
+let lastNote: "phone" | "container" | null = null;
+
+/** Where the last note went: straight to the other phone, or to a container to wait for it. */
+export function lastNoteRoute(): "phone" | "container" | null {
+  return lastNote;
+}
+
 async function sendNote(note: NetNote): Promise<boolean> {
+  lastNote = null;
   if (!bound) return false;
   let peer = peerFor(note.to);
   if (!peer) {
@@ -855,11 +913,12 @@ async function sendNote(note: NetNote): Promise<boolean> {
     return false;
   }
   try {
-    const body = JSON.stringify({ ...note, peer: note.peer ?? buildCard(bound.self) });
+    const body = JSON.stringify({ ...note, peer: note.peer ?? buildCard(liveSelf(bound.self)) });
     assertClear(body);
     const out = await sendMailbox(bound.keys, peer, "n", body, sealer);
+    lastNote = out.posted > 0 ? (out.direct ? "phone" : "container") : null;
     if (out.posted === 0) {
-      tell(out.error ? `The note did not reach a container: ${out.error}` : "The note did not reach a container.");
+      tell(out.error ? `The note did not reach that phone or a container: ${out.error}` : "The note did not reach that phone or a container.");
       return false;
     }
     return true;
@@ -869,12 +928,157 @@ async function sendNote(note: NetNote): Promise<boolean> {
   }
 }
 
-async function sendDrop(to: string, body: string): Promise<void> {
-  if (!bound) return;
+async function sendDrop(to: string, body: string): Promise<"phone" | "container"> {
+  if (!bound) throw new TransportError("unreachable", "Open your account first.");
   const peer = peerFor(to);
   if (!peer) throw new TransportError("refused", "That person's keys are not on this phone yet.");
   const out = await sendMailbox(bound.keys, peer, "d", body, sealer);
-  if (out.posted === 0) throw new TransportError("unreachable", out.error ?? "The message did not reach a container.");
+  if (out.posted === 0) throw new TransportError("unreachable", out.error ?? "The message did not reach that phone or a container.");
+  return out.direct ? "phone" : "container";
+}
+
+// ------------------------------------------------------------------ outbox
+
+/**
+ * Every outgoing message and file has a delivery state the chat can show, and nothing is dropped quietly:
+ * a send that cannot get through now waits here and is tried again, until it lands or a week has passed.
+ */
+export type DeliveryState = { state: "phone" | "container" | "waiting" | "failed"; error?: string; tries?: number; at: number };
+type Pending = { id: string; to: string; body: string; at: number; tries: number; next: number; error?: string };
+
+const OUTBOX_KEY = "flyingtomato.outbox.v1";
+const STATES_KEY = "flyingtomato.delivery.v1";
+const OUTBOX_CHARS = 6_000_000;
+const OUTBOX_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const isPendingList = (v: unknown): v is Pending[] => Array.isArray(v) && v.every((x) => isRecordLike(x) && typeof (x as Pending).id === "string" && typeof (x as Pending).body === "string");
+const isStates = (v: unknown): v is Record<string, DeliveryState> => isRecordLike(v);
+function isRecordLike(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function dropIdOf(body: string): string {
+  try {
+    const id = (JSON.parse(body) as { id?: unknown }).id;
+    if (typeof id === "string" && id) return id.slice(0, 64);
+  } catch {
+    // not JSON: fall through
+  }
+  return bytesToHex(sha256(utf8ToBytes(body))).slice(0, 16);
+}
+
+function setState(id: string, row: DeliveryState): void {
+  const map = keepRead<Record<string, DeliveryState>>(STATES_KEY, {}, isStates);
+  map[id] = row;
+  const keys = Object.keys(map);
+  if (keys.length > 2000) for (const k of keys.slice(0, keys.length - 2000)) delete map[k];
+  keepWrite(STATES_KEY, map);
+}
+
+export function deliveryState(id: string): DeliveryState | null {
+  return keepRead<Record<string, DeliveryState>>(STATES_KEY, {}, isStates)[id] ?? null;
+}
+
+/** How long to wait before the next try: 15 s, doubling, at most 10 minutes. */
+const backoff = (tries: number) => Math.min(10 * 60 * 1000, 15_000 * 2 ** Math.max(0, tries - 1));
+
+function queue(id: string, to: string, body: string, error: string): void {
+  const box = keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).filter((row) => row.id !== id);
+  const prior = keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).find((row) => row.id === id);
+  const tries = (prior?.tries ?? 0) + 1;
+  box.push({ id, to, body, at: prior?.at ?? Date.now(), tries, next: Date.now() + backoff(tries), error });
+  const chars = box.reduce((n, row) => n + row.body.length, 0);
+  if (chars > OUTBOX_CHARS || !keepWrite(OUTBOX_KEY, box)) {
+    setState(id, { state: "failed", error: "This phone has no room to keep it for a later try.", at: Date.now() });
+    return;
+  }
+  setState(id, { state: "waiting", error, tries, at: Date.now() });
+}
+
+async function deliver(id: string, to: string, body: string): Promise<void> {
+  try {
+    const where = await sendDrop(to, body);
+    keepWrite(OUTBOX_KEY, keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).filter((row) => row.id !== id));
+    setState(id, { state: where, at: Date.now() });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "It did not get through.";
+    if (err instanceof TransportError && err.kind === "refused") {
+      // Not a matter of waiting: too large for every path, or no keys. Said once, plainly, and not retried.
+      keepWrite(OUTBOX_KEY, keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).filter((row) => row.id !== id));
+      setState(id, { state: "failed", error: message, at: Date.now() });
+      return;
+    }
+    queue(id, to, body, message);
+  }
+}
+
+let flushing = false;
+
+/** Tries what is due. Runs from the receive loop, so the outbox moves whenever the app is open. */
+export async function flushOutbox(force = false): Promise<void> {
+  if (!bound || flushing) return;
+  flushing = true;
+  try {
+    const now = Date.now();
+    for (const row of keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList)) {
+      if (now - row.at > OUTBOX_DAYS_MS) {
+        keepWrite(OUTBOX_KEY, keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).filter((r) => r.id !== row.id));
+        setState(row.id, { state: "failed", error: "It could not be delivered for a week.", at: now });
+        continue;
+      }
+      if (force || row.next <= now) await deliver(row.id, row.to, row.body);
+    }
+  } finally {
+    flushing = false;
+  }
+}
+
+/** "Send now" on a waiting message, or "Try again" on a failed one that is still on this phone. */
+export async function sendNow(id: string): Promise<void> {
+  const row = keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).find((r) => r.id === id);
+  if (!row) return;
+  setState(id, { state: "waiting", tries: row.tries, at: Date.now() });
+  await deliver(row.id, row.to, row.body);
+}
+
+export function outboxHas(id: string): boolean {
+  return keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).some((row) => row.id === id);
+}
+
+export function outboxCount(): number {
+  return keepRead<Pending[]>(OUTBOX_KEY, [], isPendingList).length;
+}
+
+// ------------------------------------------------------------- phone to phone
+
+/**
+ * Both phones learn each other's keys in one round trip, with no container: this phone's signed card goes out and the
+ * other phone's signed card comes back. `target` is a full destination or the .b32.i2p name an invite link carries.
+ */
+export async function exchangeCards(target: string): Promise<Card> {
+  if (!bound) throw new TransportError("refused", "Open your account first.");
+  if (!directEnabled()) throw new TransportError("refused", "Direct phone-to-phone reach is off on the Node screen.");
+  const mine = signCard(buildCard(liveSelf(bound.self)), bound.self.edSecret);
+  assertClear(mine);
+  const reply = await sayDirect(target, `FT1 card ${mine}`);
+  if (reply === "FT1 away") throw new TransportError("unreachable", "That phone is on, but nobody is signed in.");
+  if (!reply.startsWith("FT1 card ")) throw new TransportError("unreachable", "That phone did not answer.");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(reply.slice(9));
+  } catch {
+    throw new TransportError("bad-reply", "That phone's card was not readable.");
+  }
+  const card = openSignedCard(raw);
+  if (!card) throw new TransportError("bad-reply", "That phone's card did not check.");
+  if (!rememberCard(card, { pin: true })) throw new TransportError("refused", `A different key is already known for @${card.handle}.`);
+  return card;
+}
+
+/** Whether someone is signed in on that phone right now, asked of the phone itself. */
+export async function pingAddress(address: string): Promise<PingResult | "no-direct"> {
+  const card = cardFor(address);
+  if (!card?.direct) return "no-direct";
+  return pingPeer(card.direct);
 }
 
 const queues = { notes: [] as Item[], drops: [] as Item[] };
@@ -883,9 +1087,23 @@ let lastPump = 0;
 const PUMP_MS = 7000;
 
 /** One mailbox read feeds both queues, so reading notes can never swallow a mail drop or the other way round. */
+let inflight: Promise<void> | null = null;
+
 async function pump(): Promise<void> {
+  // Notes and drops are read in the same pulse: the second caller waits for the first read instead of finding
+  // an empty queue and leaving its items for the next pulse.
+  if (inflight) return inflight;
   if (!bound || pumping || Date.now() - lastPump < PUMP_MS) return;
+  inflight = pumpOnce().finally(() => {
+    inflight = null;
+  });
+  return inflight;
+}
+
+async function pumpOnce(): Promise<void> {
+  if (!bound) return;
   pumping = true;
+  void flushOutbox();
   try {
     const got = await pullMailbox(bound.keys, sealer);
     lastPump = Date.now();
@@ -927,8 +1145,44 @@ async function receiveNotes(address: string): Promise<NetNote[]> {
   return notes;
 }
 
+/** The room a drop belongs to, when it is a line for a private room rather than mail. */
+function roomOf(body: string): string | null {
+  try {
+    const thread = (JSON.parse(body) as { thread?: unknown }).thread;
+    return typeof thread === "string" && thread ? thread : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mail and private-room lines share one read, but each reader takes only its own: the chat used to drain
+ * every drop and discard room lines, and a room used to discard mail and other rooms' lines.
+ */
 async function receiveDrops(address: string): Promise<string[]> {
   await pump();
   void address;
-  return queues.drops.splice(0).filter((item) => !phraseMaterial(item.body)).map((item) => item.body);
+  const mine: string[] = [];
+  const keep: Item[] = [];
+  for (const item of queues.drops.splice(0)) {
+    if (phraseMaterial(item.body)) continue;
+    if (roomOf(item.body)) keep.push(item);
+    else mine.push(item.body);
+  }
+  queues.drops.push(...keep.slice(-500));
+  return mine;
+}
+
+/** Lines for one private room, left for the room's own reader. Other rooms' lines and mail stay queued. */
+export async function pullRoomDrops(address: string, room: string): Promise<string[]> {
+  if (legacyClearnet()) return pullDrops(address);
+  await pump();
+  const mine: string[] = [];
+  const keep: Item[] = [];
+  for (const item of queues.drops.splice(0)) {
+    if (roomOf(item.body) === room) mine.push(item.body);
+    else keep.push(item);
+  }
+  queues.drops.push(...keep);
+  return mine;
 }

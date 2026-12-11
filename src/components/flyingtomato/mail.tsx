@@ -4,6 +4,7 @@ import { formatPhone } from "@/lib/flyingtomato/phonebook";
 import type { ChatFile, Circle, Peer } from "@/lib/flyingtomato/types";
 import { isOnline, readAnnouncements, readBlocked } from "@/lib/flyingtomato/presence";
 import { hasReceipt, opener, seenAt } from "@/lib/flyingtomato/delivery";
+import { deliveryState, outboxHas, sendNow } from "@/lib/flyingtomato/directory";
 import { PeopleSearch } from "./people";
 import { Composer } from "./composer";
 import { Button, Card, TextField, clock } from "./ui";
@@ -191,13 +192,7 @@ export function MailView() {
                       {message.file ? <Attachment file={message.file} light /> : null}
                       <p className="sig-meta">
                         {clock(message.at)}
-                        {message.outgoing
-                          ? hasReceipt(message.id)
-                            ? " · Delivered"
-                            : isOnline(seenAt(thread.id))
-                              ? " · Not confirmed"
-                              : " · Offline · outbox"
-                          : ""}
+                        {message.outgoing ? <Delivery id={message.id} online={isOnline(seenAt(thread.id))} /> : null}
                       </p>
                     </div>
                   ),
@@ -221,6 +216,36 @@ export function MailView() {
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** Where an outgoing message is, from this phone's own records: the other side's receipt, or how far it got. */
+function Delivery({ id, online }: { id: string; online: boolean }) {
+  const [busy, setBusy] = useState(false);
+  if (hasReceipt(id)) return <> · Delivered</>;
+  const row = deliveryState(id);
+  if (!row) return <>{online ? " · Not confirmed" : " · Not confirmed yet"}</>;
+  if (row.state === "phone") return <> · Reached their phone</>;
+  if (row.state === "container") return <> · Held for them by a container</>;
+  if (row.state === "waiting" && !row.tries) return <> · Sending</>;
+  const label = row.state === "failed" ? ` · Not sent${row.error ? `: ${row.error}` : ""}` : ` · Waiting to send${row.tries ? ` (try ${row.tries})` : ""}`;
+  return (
+    <>
+      {label}
+      {row.state === "waiting" || outboxHas(id) ? (
+        <button
+          type="button"
+          className="ml-2 underline"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            void sendNow(id).finally(() => setBusy(false));
+          }}
+        >
+          {busy ? "Sending" : row.state === "failed" ? "Try again" : "Send now"}
+        </button>
+      ) : null}
+    </>
   );
 }
 

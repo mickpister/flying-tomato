@@ -20,7 +20,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "typecheck:ft": "tsc -p tsconfig.json",
-    "test:ft": "node --experimental-strip-types --no-warnings --test tests/discovery.test.mjs tests/app.test.mjs",
+    "test:ft": "node --experimental-strip-types --no-warnings --test tests/discovery.test.mjs tests/direct.test.mjs tests/app.test.mjs tests/p2p.test.mjs",
     "build:android": "vite build -c scripts/android.vite.config.ts --outDir android/app/src/main/assets/www --emptyOutDir"
   },
   "dependencies": {

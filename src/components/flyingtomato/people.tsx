@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { notePhones } from "@/lib/flyingtomato/alive";
-import { keyCommitment, listingStatus, searchDirectory, searchStatus, type PresenceHit } from "@/lib/flyingtomato/directory";
+import { keyCommitment, listingStatus, pingAddress, searchDirectory, searchStatus, type PresenceHit } from "@/lib/flyingtomato/directory";
+import { DISCOVERY } from "@/lib/flyingtomato/contract.mjs";
+import { cardFor } from "@/lib/flyingtomato/rollup";
 import { onlineRoster, type Summary } from "@/lib/flyingtomato/rollup";
 import { isOnline, isPrivate, readAnnouncements, readBlocked, setBlocked, setPrivate, subscribePresence } from "@/lib/flyingtomato/presence";
 import { formatPhone, readBook } from "@/lib/flyingtomato/phonebook";
@@ -109,6 +111,7 @@ export function PeopleSearch() {
   const [now, setNow] = useState(() => Date.now());
   const [network, setNetwork] = useState<Summary[]>([]);
   const [netNote, setNetNote] = useState("");
+  const [checks, setChecks] = useState<Record<string, string>>({});
   const blocked = readBlocked();
   const me = secrets ? `${secrets.handle}@flyingtomato` : "";
   const profile = useFlyingTomato((s) => s.profile);
@@ -333,7 +336,28 @@ export function PeopleSearch() {
                 <span className="block text-sm text-fg">{hit.displayName}</span>
                 <span className="font-mono text-xs text-muted">@{hit.handle}{hit.phone ? ` · ${hit.phone}` : ""}</span>
               </span>
-              <span className="text-xs" style={{ color: "#3dd68c" }}>Online</span>
+              {checks[hit.address] ? (
+                <span className="text-xs text-muted">{checks[hit.address]}</span>
+              ) : now - hit.at < DISCOVERY.onlineMs ? (
+                <span className="text-xs" style={{ color: "#3dd68c" }}>Online</span>
+              ) : (
+                <span className="text-xs text-muted">Not seen lately</span>
+              )}
+              {cardFor(hit.address)?.direct ? (
+                <button
+                  type="button"
+                  className="text-sm text-clove"
+                  onClick={() => {
+                    setChecks((prev) => ({ ...prev, [hit.address]: "Asking their phone…" }));
+                    void pingAddress(hit.address).then((result) => {
+                      const text = { online: "On now", away: "Phone on, signed out", busy: "Busy, try again", unreachable: "No answer", "no-direct": "No direct address" }[result];
+                      setChecks((prev) => ({ ...prev, [hit.address]: text }));
+                    });
+                  }}
+                >
+                  Check
+                </button>
+              ) : null}
               <button type="button" className="text-sm text-clove" onClick={() => void introduce(hit.address, hit.displayName)}>
                 Say hello
               </button>

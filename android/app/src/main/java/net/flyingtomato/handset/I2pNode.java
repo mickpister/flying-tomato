@@ -15,6 +15,10 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 
 /** Starts the packaged i2pd binary and speaks SAM to that process only. */
@@ -53,6 +57,12 @@ public final class I2pNode {
             json.put("hello", hello);
             json.put("b32", b32);
             json.put("error", error);
+            // The public destination only. The private key never leaves the files directory.
+            json.put("destination", destination);
+            json.put("anchored", anchored);
+            json.put("anchorError", anchorError);
+            json.put("acceptors", live.get());
+            json.put("present", present);
         } catch (Exception ignored) {
             // status is best-effort
         }
@@ -76,7 +86,7 @@ public final class I2pNode {
             // Building an I2P tunnel can take a while. The read timeout is per read, not per request.
             Socket socket = openSam(60000);
             try {
-                String greeted = exchange(socket, "HELLO VERSION MIN=3.0 MAX=3.1\n");
+                String greeted = exchange(socket, HELLO);
                 if (!greeted.contains("RESULT=OK")) return DinsWire.refused("The router did not answer.");
                 String ready = exchange(socket, "STREAM CONNECT ID=ft DESTINATION=" + destination.trim() + " SILENT=false\n");
                 if (!ready.contains("RESULT=OK")) return DinsWire.refused("The container did not accept the stream.");
@@ -95,152 +105,312 @@ public final class I2pNode {
         }
     }
 
+    /** Version 0.01 entry point for invite links: one line to a .b32.i2p name. Kept for older pages. */
     public String connect(String name, String line) {
-        try {
-            seeds.assertClear(name);
-            seeds.assertClear(line);
-            if (b32.isEmpty()) return "Waiting for others to join the network.";
-            String lookup = sam("NAMING LOOKUP NAME=" + name.trim() + "\n", 20000);
-            if (!lookup.contains("RESULT=OK")) throw new IllegalStateException(lookup);
-            String value = field(lookup, "VALUE");
-            if (value.isEmpty()) throw new IllegalStateException("SAM did not return a destination.");
-            Socket socket = openSam(25000);
-            try {
-                String greeted = exchange(socket, "HELLO VERSION MIN=3.0 MAX=3.1\n");
-                if (!greeted.contains("RESULT=OK")) throw new IllegalStateException(greeted);
-                String ready = exchange(socket, "STREAM CONNECT ID=ft DESTINATION=" + value + " SILENT=false\n");
-                if (!ready.contains("RESULT=OK")) throw new IllegalStateException(ready);
-                OutputStream out = socket.getOutputStream();
-                out.write((line.replace("\n", " ") + "\n").getBytes(StandardCharsets.UTF_8));
-                out.flush();
-                return readLine(socket);
-            } finally {
-                socket.close();
-            }
-        } catch (Exception err) {
-            return "Waiting for others to join the network.";
-        }
+        String reply = ask(name, line == null ? "" : line.replace("\n", " "));
+        return reply.startsWith("FT1 unreachable") || reply.startsWith("FT1 offline") ? "Waiting for others to join the network." : reply;
     }
 
+    // ------------------------------------------------------------------ the router and the session
+
+    private static final String HELLO = "HELLO VERSION MIN=3.1 MAX=3.1\n";
+    private static final int ACCEPTORS = 3;
+    private static final int CONTROL_MAX = 8192;
+    private final AtomicInteger generation = new AtomicInteger();
+    private final DirectWire limiter = DirectWire.limiter();
+    private volatile Process router;
+    private volatile boolean present;
+    private volatile boolean anchored;
+    private volatile String anchorError = "";
+    private final AtomicInteger live = new AtomicInteger();
+
+    private File dataDir() {
+        return new File(activity.getFilesDir(), "i2pd");
+    }
+
+    /** Keeps the router and the session up for as long as the screen lives. A lost session is rebuilt with backoff. */
     private void run() {
-        try {
-            File dir = new File(activity.getFilesDir(), "i2pd");
-            if (!dir.mkdirs() && !dir.isDirectory()) throw new IllegalStateException("No data directory.");
-            copyAssets("i2pd/certificates", new File(dir, "certificates"));
-            File conf = new File(dir, "i2pd.conf");
-            File logFile = new File(dir, "i2pd.log");
-            write(
-                    conf,
-                    "ipv4=true\nipv6=false\nnotransit=true\nbandwidth=L\nnat=false\nupnp.enabled=false\n"
-                            + "sam.enabled=true\nsam.address=127.0.0.1\nsam.port=7656\n"
-                            + "log=file\nloglevel=warn\nlogfile="
-                            + logFile.getAbsolutePath()
-                            + "\ndaemon=false\n");
-            File packed = new File(activity.getApplicationInfo().nativeLibraryDir, "libi2pd.so");
-            if (!packed.isFile()) throw new IllegalStateException("The I2P router binary is not in this build.");
-            if (portOpen()) {
-                error = "Port 7656 is already in use, so this phone did not start its own router.";
+        long wait = 2000L;
+        while (!activity.isFinishing()) {
+            try {
+                ensureRouter();
+                serveSession();
+                wait = 2000L;
+            } catch (Exception err) {
+                String message = err.getMessage() == null ? "" : err.getMessage();
+                if (message.contains("not in this build") || message.contains("already in use")) error = message;
+            }
+            try {
+                Thread.sleep(wait);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
                 return;
             }
-            File exec = new File(dir, "i2pd.bin");
-            if (!exec.isFile() || exec.length() != packed.length()) copyFile(packed, exec);
-            exec.setExecutable(true, false);
-            ProcessBuilder builder =
-                    new ProcessBuilder(
-                            exec.getAbsolutePath(),
-                            "--datadir",
-                            dir.getAbsolutePath(),
-                            "--conf",
-                            conf.getAbsolutePath());
-            builder.directory(dir);
-            builder.redirectErrorStream(true);
-            Process process = builder.start();
-            Thread logger =
-                    new Thread(
-                            () -> {
-                                try (BufferedReader reader =
-                                        new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                                    String line;
-                                    while ((line = reader.readLine()) != null) remember(line);
-                                } catch (Exception ignored) {
-                                    // the router process ended
-                                }
-                            },
-                            "i2pd-log");
-            logger.setDaemon(true);
-            logger.start();
-            long deadline = System.currentTimeMillis() + 90000L;
-            while (System.currentTimeMillis() < deadline && !portOpen()) {
-                if (!process.isAlive()) return;
-                Thread.sleep(400);
-            }
-            if (!portOpen()) {
-                return;
-            }
-            hello = sam("HELLO VERSION MIN=3.0 MAX=3.1\n", 20000);
-            if (!hello.contains("RESULT=OK")) throw new IllegalStateException(hello);
-            sessionSocket = openSam(120000);
-            String greeted = exchange(sessionSocket, "HELLO VERSION MIN=3.0 MAX=3.1\n");
-            if (!greeted.contains("RESULT=OK")) throw new IllegalStateException(greeted);
-            String session = exchange(sessionSocket, "SESSION CREATE STYLE=STREAM ID=ft DESTINATION=TRANSIENT\n");
-            if (!session.contains("RESULT=OK")) throw new IllegalStateException(session);
-            destination = field(session, "DESTINATION");
-            b32 = base32(sha256(i2p64(destination))) + ".b32.i2p";
-            acceptLoop();
-        } catch (Exception err) {
-            if (err.getMessage() != null && err.getMessage().contains("not in this build")) error = err.getMessage();
+            wait = Math.min(60000L, wait * 2);
         }
     }
 
-    private void acceptLoop() {
-        while (!activity.isFinishing()) {
-            Socket socket = null;
-            try {
-                socket = openSam(0);
-                String helloLine = exchange(socket, "HELLO VERSION MIN=3.0 MAX=3.1\n");
-                if (!helloLine.contains("RESULT=OK")) throw new IllegalStateException(helloLine);
-                String accepted = exchange(socket, "STREAM ACCEPT ID=ft SILENT=false\n");
-                if (!accepted.contains("RESULT=OK")) throw new IllegalStateException(accepted);
-                socket.setSoTimeout(0);
-                String identity = readLine(socket);
-                if (identity.isEmpty()) throw new IllegalStateException("The inbound stream had no peer.");
-                String payload = readLine(socket);
-                deliver(payload);
-                OutputStream out = socket.getOutputStream();
-                out.write("FT1 accepted\n".getBytes(StandardCharsets.UTF_8));
-                out.flush();
-            } catch (Exception err) {
-                try {
-                    Thread.sleep(2000);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    return;
+    private void ensureRouter() throws Exception {
+        Process running = router;
+        if (running != null && running.isAlive() && portOpen()) return;
+        File dir = dataDir();
+        if (!dir.mkdirs() && !dir.isDirectory()) throw new IllegalStateException("No data directory.");
+        copyAssets("i2pd/certificates", new File(dir, "certificates"));
+        File conf = new File(dir, "i2pd.conf");
+        File logFile = new File(dir, "i2pd.log");
+        write(
+                conf,
+                "ipv4=true\nipv6=false\nnotransit=true\nbandwidth=L\nnat=false\nupnp.enabled=false\n"
+                        + "sam.enabled=true\nsam.address=127.0.0.1\nsam.port=7656\n"
+                        + "log=file\nloglevel=warn\nlogfile="
+                        + logFile.getAbsolutePath()
+                        + "\ndaemon=false\n");
+        File packed = new File(activity.getApplicationInfo().nativeLibraryDir, "libi2pd.so");
+        if (!packed.isFile()) throw new IllegalStateException("The I2P router binary is not in this build.");
+        // Another app's SAM port is never used: it could read every stream this phone opens.
+        if (portOpen()) throw new IllegalStateException("Port 7656 is already in use, so this phone did not start its own router.");
+        File exec = new File(dir, "i2pd.bin");
+        if (!exec.isFile() || exec.length() != packed.length()) copyFile(packed, exec);
+        exec.setExecutable(true, false);
+        ProcessBuilder builder =
+                new ProcessBuilder(exec.getAbsolutePath(), "--datadir", dir.getAbsolutePath(), "--conf", conf.getAbsolutePath());
+        builder.directory(dir);
+        builder.redirectErrorStream(true);
+        Process process = builder.start();
+        router = process;
+        Thread logger =
+                new Thread(
+                        () -> {
+                            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+                                String line;
+                                while ((line = reader.readLine()) != null) remember(line);
+                            } catch (Exception ignored) {
+                                // the router process ended
+                            }
+                        },
+                        "i2pd-log");
+        logger.setDaemon(true);
+        logger.start();
+        long deadline = System.currentTimeMillis() + 90000L;
+        while (System.currentTimeMillis() < deadline && !portOpen()) {
+            if (!process.isAlive()) throw new IllegalStateException("The router stopped while starting.");
+            Thread.sleep(400);
+        }
+        if (!portOpen()) throw new IllegalStateException("The router did not open its port.");
+        hello = sam(HELLO.trim() + "\n", 20000);
+    }
+
+    /** The phrase-anchored key when the page has given one, otherwise a key this phone made once and kept. */
+    private String sessionKey(boolean useAnchor) throws Exception {
+        File anchorFile = new File(dataDir(), "anchor.key");
+        if (useAnchor && anchorFile.isFile()) {
+            String priv = read(anchorFile);
+            if (DirectWire.fullDestination(priv)) return priv;
+        }
+        File kept = new File(dataDir(), "kept.key");
+        String priv = kept.isFile() ? read(kept) : "";
+        if (DirectWire.fullDestination(priv)) return priv;
+        String made = sam("DEST GENERATE SIGNATURE_TYPE=7 CRYPTO_TYPE=4\n", 20000);
+        priv = field(made, "PRIV");
+        if (!DirectWire.fullDestination(priv)) throw new IllegalStateException("The router did not make a key.");
+        writeAtomic(kept, priv);
+        return priv;
+    }
+
+    private void serveSession() throws Exception {
+        boolean tryAnchor = new File(dataDir(), "anchor.key").isFile();
+        Socket session = openSam(120000);
+        try {
+            if (!exchange(session, HELLO).contains("RESULT=OK")) throw new IllegalStateException("SAM hello failed.");
+            String priv = sessionKey(tryAnchor);
+            String created = exchange(session, "SESSION CREATE STYLE=STREAM ID=ft DESTINATION=" + priv + " SIGNATURE_TYPE=7\n");
+            if (!created.contains("RESULT=OK")) {
+                if (tryAnchor && created.contains("INVALID_KEY")) {
+                    // A key the router will not load is set aside, and the kept key takes over on the next round.
+                    new File(dataDir(), "anchor.key").renameTo(new File(dataDir(), "anchor.refused"));
+                    anchorError = "The router refused the address made from the recovery phrase.";
                 }
-            } finally {
-                if (socket != null) {
+                throw new IllegalStateException("The router refused the session.");
+            }
+            String named = exchange(session, "NAMING LOOKUP NAME=ME\n");
+            String pub = field(named, "VALUE");
+            if (!DirectWire.fullDestination(pub)) throw new IllegalStateException("The router did not name this phone.");
+            destination = pub;
+            b32 = base32(sha256(i2p64(pub))) + ".b32.i2p";
+            anchored = tryAnchor;
+            if (tryAnchor) anchorError = "";
+            sessionSocket = session;
+            int gen = generation.incrementAndGet();
+            for (int i = 0; i < ACCEPTORS; i++) {
+                Thread thread = new Thread(() -> acceptLoop(gen), "i2p-accept");
+                thread.setDaemon(true);
+                thread.start();
+            }
+            session.setSoTimeout(0);
+            InputStream in = session.getInputStream();
+            while (!activity.isFinishing()) {
+                String line = readControl(in);
+                if (line == null) break; // the router dropped the session
+                if (line.startsWith("PING")) {
+                    session.getOutputStream().write(("PONG" + line.substring(4) + "\n").getBytes(StandardCharsets.UTF_8));
+                    session.getOutputStream().flush();
+                }
+            }
+        } finally {
+            generation.incrementAndGet();
+            sessionSocket = null;
+            b32 = "";
+            destination = "";
+            try {
+                session.close();
+            } catch (Exception ignored) {
+                // already closed
+            }
+        }
+    }
+
+    /** Takes the phrase-anchored private key from the page. The session is rebuilt with it when it differs. */
+    public String anchor(String priv) {
+        try {
+            if (!DirectWire.fullDestination(priv) || priv.trim().length() < 600) return "refused";
+            File dir = dataDir();
+            if (!dir.mkdirs() && !dir.isDirectory()) return "refused";
+            File anchorFile = new File(dir, "anchor.key");
+            if (anchorFile.isFile() && read(anchorFile).equals(priv.trim())) return anchored ? "same" : "pending";
+            writeAtomic(anchorFile, priv.trim());
+            new File(dir, "anchor.refused").delete();
+            Socket current = sessionSocket;
+            if (current != null) current.close();
+            return "changed";
+        } catch (Exception err) {
+            return "refused";
+        }
+    }
+
+    /** Whether someone is signed in on this phone. A ping is answered "away" otherwise. */
+    public void setPresent(boolean on) {
+        present = on;
+    }
+
+    private void acceptLoop(int gen) {
+        live.incrementAndGet();
+        try {
+            while (!activity.isFinishing() && gen == generation.get()) {
+                Socket socket = null;
+                try {
+                    socket = openSam(0);
+                    if (!exchange(socket, HELLO).contains("RESULT=OK")) throw new IllegalStateException("hello");
+                    // SILENT=false: a silent accept sends no status line. The caller's destination line is read and dropped.
+                    String accepted = exchange(socket, "STREAM ACCEPT ID=ft SILENT=false\n");
+                    if (!accepted.contains("RESULT=OK")) throw new IllegalStateException(accepted);
+                    socket.setSoTimeout(0);
+                    InputStream in = socket.getInputStream();
+                    String caller = DirectWire.readLine(in, CONTROL_MAX);
+                    if (caller == null || caller.isEmpty()) continue;
+                    // A caller that connects and then says nothing would hold this acceptor forever.
+                    socket.setSoTimeout(30000);
+                    String reply = answer(DirectWire.readLine(in, DirectWire.LINE_MAX));
+                    OutputStream out = socket.getOutputStream();
+                    out.write((reply + "\n").getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                } catch (Exception err) {
                     try {
-                        socket.close();
-                    } catch (Exception ignored) {
-                        // already closed
+                        Thread.sleep(2000);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                } finally {
+                    if (socket != null) {
+                        try {
+                            socket.close();
+                        } catch (Exception ignored) {
+                            // already closed
+                        }
                     }
                 }
             }
+        } finally {
+            live.decrementAndGet();
         }
     }
 
-    private void deliver(String payload) {
-        if (seeds.leaves(payload)) return;
+    /** One inbound line, one reply. The page decides; this side only checks size, rate and the recovery phrase. */
+    private String answer(String line) {
+        if (line == null) return "FT1 refused too-large";
+        if (!limiter.admit(System.currentTimeMillis())) return "FT1 busy";
+        if (seeds.leaves(line)) return "FT1 refused";
+        if (DirectWire.verb(line).isEmpty()) return "FT1 unknown";
+        if (!present && "ping".equals(DirectWire.verb(line))) return "FT1 away";
+        String reply = askPage(line);
+        return seeds.leaves(reply) ? "FT1 refused" : reply;
+    }
+
+    private String askPage(String line) {
         WebView view = webView;
-        if (view == null) return;
-        String quoted = JSONObject.quote(payload);
+        if (view == null) return "FT1 away";
+        String quoted = JSONObject.quote(line);
+        // Pages from before this version only have __i2pInbound, which shows a notice and returns nothing.
+        String script =
+                "(function(){try{if(window.__i2pLine)return String(window.__i2pLine(" + quoted + "));"
+                        + "if(window.__i2pInbound){window.__i2pInbound(" + quoted + ");return 'FT1 accepted';}"
+                        + "return 'FT1 away';}catch(e){return 'FT1 refused';}})()";
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<String> value = new AtomicReference<>(null);
         activity.runOnUiThread(
-                () -> view.evaluateJavascript("window.__i2pInbound && window.__i2pInbound(" + quoted + ")", null));
+                () ->
+                        view.evaluateJavascript(
+                                script,
+                                result -> {
+                                    value.set(result);
+                                    done.countDown();
+                                }));
+        try {
+            if (!done.await(8, TimeUnit.SECONDS)) return "FT1 busy";
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return "FT1 busy";
+        }
+        return DirectWire.pageReply(value.get(), "FT1 away");
+    }
+
+    /** One line to another phone and its one-line answer. Blocking: callers run it off the page's thread. */
+    public String ask(String target, String line) {
+        try {
+            if (!DirectWire.lineOk(line)) return "FT1 refused";
+            seeds.assertClear(line);
+            if (b32.isEmpty()) return "FT1 offline";
+            String dest = target == null ? "" : target.trim();
+            if (DirectWire.b32Address(dest)) {
+                String lookup = sam("NAMING LOOKUP NAME=" + dest.toLowerCase(Locale.US) + "\n", 30000);
+                dest = lookup.contains("RESULT=OK") ? field(lookup, "VALUE") : "";
+            }
+            if (!DirectWire.fullDestination(dest)) return "FT1 unreachable";
+            if (dest.equals(destination)) return "FT1 refused self";
+            Socket socket = openSam(60000);
+            try {
+                if (!exchange(socket, HELLO).contains("RESULT=OK")) return "FT1 unreachable";
+                String ready = exchange(socket, "STREAM CONNECT ID=ft DESTINATION=" + dest + " SILENT=false\n");
+                if (!ready.contains("RESULT=OK")) return "FT1 unreachable";
+                OutputStream out = socket.getOutputStream();
+                out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                String reply = DirectWire.readLine(socket.getInputStream(), DirectWire.LINE_MAX);
+                return reply == null || reply.isEmpty() ? "FT1 unreachable" : reply;
+            } finally {
+                socket.close();
+            }
+        } catch (SecurityException refused) {
+            return "FT1 refused";
+        } catch (Exception err) {
+            return "FT1 unreachable";
+        }
     }
 
     private String sam(String command, int timeoutMs) throws Exception {
         Socket socket = openSam(timeoutMs);
         try {
-            String greeted = exchange(socket, "HELLO VERSION MIN=3.0 MAX=3.1\n");
+            String greeted = exchange(socket, HELLO);
             if (!greeted.contains("RESULT=OK")) return greeted;
             return exchange(socket, command);
         } finally {
@@ -263,16 +433,39 @@ public final class I2pNode {
     }
 
     private static String readLine(Socket socket) throws Exception {
+        String line = DirectWire.readLine(socket.getInputStream(), CONTROL_MAX);
+        return line == null ? "" : line;
+    }
+
+    /** A SAM control line, or null at the end of the stream. Overlong lines are skipped, not cut. */
+    private static String readControl(InputStream in) throws Exception {
         ByteArrayOutputStream raw = new ByteArrayOutputStream();
-        InputStream in = socket.getInputStream();
+        boolean any = false;
+        boolean over = false;
         while (true) {
             int next = in.read();
-            if (next < 0) break;
-            if (next == '\n') break;
-            if (next != '\r') raw.write(next);
-            if (raw.size() > 20000) break;
+            if (next < 0) return any ? (over ? "" : new String(raw.toByteArray(), StandardCharsets.UTF_8)) : null;
+            any = true;
+            if (next == '\n') return over ? "" : new String(raw.toByteArray(), StandardCharsets.UTF_8);
+            if (next == '\r') continue;
+            if (raw.size() >= CONTROL_MAX) over = true;
+            else raw.write(next);
         }
-        return raw.toString(StandardCharsets.UTF_8);
+    }
+
+    private static String read(File file) throws Exception {
+        try (InputStream in = new FileInputStream(file)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            copy(in, out);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+        }
+    }
+
+    /** Written beside the target and renamed over it, so a crash never leaves half a key. */
+    private static void writeAtomic(File file, String text) throws Exception {
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        write(tmp, text);
+        if (!tmp.renameTo(file)) throw new IllegalStateException("The key was not saved.");
     }
 
     private static String field(String line, String key) {
@@ -310,7 +503,7 @@ public final class I2pNode {
     private static void copyFile(File from, File to) throws Exception {
         try (InputStream in = new FileInputStream(from);
                 OutputStream out = new FileOutputStream(to)) {
-            in.transferTo(out);
+            copy(in, out);
         }
     }
 
@@ -325,8 +518,15 @@ public final class I2pNode {
         if (parent != null) parent.mkdirs();
         try (InputStream in = activity.getAssets().open(assetPath);
                 OutputStream out = new FileOutputStream(dest)) {
-            in.transferTo(out);
+            copy(in, out);
         }
+    }
+
+    /** InputStream.transferTo and readAllBytes arrived in Android 13 (API 33). This app runs from Android 8 (API 26). */
+    private static void copy(InputStream in, OutputStream out) throws java.io.IOException {
+        byte[] buffer = new byte[16384];
+        int n;
+        while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
     }
 
     private static void write(File file, String text) throws Exception {

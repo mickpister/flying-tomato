@@ -3,6 +3,7 @@ import { noteSeed } from "@/lib/flyingtomato/alive";
 import { listingStatus } from "@/lib/flyingtomato/directory";
 import { addSeed, removeSeed, readSeeds } from "@/lib/flyingtomato/seeds";
 import { VERSION } from "@/lib/flyingtomato/node-link";
+import { DirectCard } from "./direct-card";
 import { Button, Card } from "./ui";
 
 type Status = { online?: boolean; budget?: number; used?: number; files?: number; dest?: string; at?: number; error?: string; bytes?: number; data?: string };
@@ -53,6 +54,7 @@ export function SeedAdmin() {
           A container you leave running is a peer. Files you seed stay on DINS. A private backup, if you elect one, stays on that container only. It is not published, and no other person learns where it sits.
         </p>
       </Card>
+      <DirectCard />
       <Card>
         <label className="block text-sm text-fg">
           Destination
@@ -95,7 +97,7 @@ export function SeedAdmin() {
           </Button>
         </div>
         {seedsNow.length === 0 ? (
-          <p className="mt-2 text-sm text-muted">No container is set, so nobody can find you and you cannot find anyone yet.</p>
+          <p className="mt-2 text-sm text-muted">No container is set. People with your invite link can still reach this phone directly, but searching by name needs a container.</p>
         ) : (
           <ul className="mt-2 grid gap-1 text-sm text-fg">
             {seedsNow.map((seed) => (

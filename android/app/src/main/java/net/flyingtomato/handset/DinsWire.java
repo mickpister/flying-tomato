@@ -48,7 +48,7 @@ final class DinsWire {
             got.write(buf, 0, n);
             if (got.size() > REPLY_CAP) return null;
         }
-        String text = got.toString(StandardCharsets.UTF_8);
+        String text = new String(got.toByteArray(), StandardCharsets.UTF_8);
         int split = text.indexOf("\r\n\r\n");
         return split >= 0 ? text.substring(split + 4) : text;
     }

@@ -16,6 +16,7 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { canon, isHex, lines, normHandle, normPhone, seal, tokenAndSeal, unseal } from "./contract.mjs";
 import { isRecord, keepRead, keepWrite } from "./keep.ts";
 import { signRoll2, verifyRoll2 } from "./keyroll.ts";
+import { isDestination } from "./i2pkey.ts";
 import { homeSeeds, queryOrder } from "./seeds.ts";
 import { ask, query, TransportError } from "./transport.ts";
 import { commit, prove, verify } from "./zkroll.ts";
@@ -28,6 +29,8 @@ export type Self = {
   edPub: string;
   xPub: string;
   kemPub: string;
+  /** This phone's I2P destination, set by the caller when direct reach is on. */
+  direct?: string;
 };
 
 /** What anyone may read about a listed person, and what a private person's sealed copies contain. No phone number. */
@@ -41,6 +44,8 @@ export type Card = {
   tp: string;
   rollSig2: string;
   home: string[];
+  /** This phone's own I2P destination, when it accepts direct streams. Covered by every signature the card travels under. */
+  direct?: string;
 };
 
 export type Found = { card: Card; listed: boolean; online: boolean; ageMs: number; exact: boolean };
@@ -77,10 +82,11 @@ export function bumpRoll(): number {
   return next;
 }
 
-export function buildCard(self: Self, home = homeSeeds()): Card {
+export function buildCard(self: Self, home = homeSeeds(), direct = self.direct ?? ""): Card {
   const tp = tokens("p", self.phone).token;
   const roll = currentRoll();
   return {
+    ...(isDestination(direct) ? { direct } : {}),
     handle: normHandle(self.handle),
     displayName: self.displayName.slice(0, 40),
     xPub: self.xPub,
@@ -177,8 +183,9 @@ export function withdraw(self: Self): Promise<Outcome> {
 
 type Expect = { th?: string; tp?: string; handle?: string; seal?: { key: Uint8Array; which: "sealH" | "sealP" } };
 
-const isCard = (v: unknown): v is Card =>
+export const isCard = (v: unknown): v is Card =>
   isRecord(v) &&
+  (v.direct === undefined || isDestination(v.direct)) &&
   typeof v.handle === "string" &&
   typeof v.displayName === "string" &&
   isHex(v.xPub, 32) &&
@@ -302,23 +309,63 @@ export async function onlineRoster(cursor = 0, limit = 50): Promise<{ people: Su
   return { people: [...merged.values()].sort((a, b) => a.ageMs - b.ageMs), next, reached, error: reached ? undefined : error };
 }
 
+// ----------------------------------------------------- cards swapped directly
+
+const cardLine = (card: Card, ts: number) => `flying-tomato-card-v1|${canon(card)}|${ts}`;
+const CARD_SKEW_MS = 10 * 60 * 1000;
+
+/** A card handed straight to another phone, signed whole, because no container record or note carries it. */
+export function signCard(card: Card, edSecret: string, ts = Date.now()): string {
+  return JSON.stringify({ card, ts, sig: bytesToHex(ed25519.sign(utf8ToBytes(cardLine(card, ts)), hexToBytes(edSecret))) });
+}
+
+/** The card, when it is whole, signed by its own key, recent, and its key roll checks. Otherwise null. */
+export function openSignedCard(raw: unknown, now = Date.now()): Card | null {
+  try {
+    if (!isRecord(raw) || !isCard(raw.card) || typeof raw.ts !== "number" || Math.abs(now - raw.ts) > CARD_SKEW_MS) return null;
+    const card = raw.card;
+    if (!ed25519.verify(hexToBytes(String(raw.sig)), utf8ToBytes(cardLine(card, raw.ts)), hexToBytes(card.edPub))) return null;
+    if (!/^[a-z][a-z0-9-]{2,20}$/.test(card.handle) || card.displayName.length > 40) return null;
+    if (!verifyRoll2(card.edPub, card.tp, card.roll, card.xPub, card.kemPub, card.rollSig2)) return null;
+    return card;
+  } catch {
+    return null;
+  }
+}
+
 // ------------------------------------------------------------ known cards
 
-const isCardMap = (v: unknown): v is Record<string, Card & { at: number }> => isRecord(v) && Object.values(v).every((x) => isCard(x));
+type CardMap = Record<string, Card & { at: number }>;
 
-/** Who we can write to: filled by search results and by accepted introductions. Bounded. */
-export function rememberCard(card: Card): void {
-  const map = keepRead<Record<string, Card & { at: number }>>(CARDS_KEY, {}, isCardMap);
-  map[`${card.handle}@flyingtomato`] = { ...card, at: Date.now() };
+/** One damaged entry costs that entry, not the whole address book. */
+function readCards(): CardMap {
+  const raw = keepRead<Record<string, unknown>>(CARDS_KEY, {}, isRecord);
+  const out: CardMap = {};
+  for (const [k, v] of Object.entries(raw)) if (isCard(v)) out[k] = { ...v, at: Number((v as { at?: unknown }).at) || 0 };
+  return out;
+}
+
+/**
+ * Who we can write to: filled by search results and by accepted introductions. Bounded.
+ * `pin`: a card that arrived with nobody vouching for the name (a direct swap) never replaces a different key
+ * already known for that name. Returns false when it was not kept.
+ */
+export function rememberCard(card: Card, options: { pin?: boolean } = {}): boolean {
+  const map = readCards();
+  const address = `${card.handle}@flyingtomato`;
+  const prior = map[address];
+  if (options.pin && prior && prior.edPub !== card.edPub) return false;
+  if (prior && prior.edPub === card.edPub && card.roll < prior.roll) return false;
+  map[address] = { ...card, at: Date.now() };
   const keys = Object.keys(map);
   if (keys.length > 500) {
     keys.sort((a, b) => (map[a]?.at ?? 0) - (map[b]?.at ?? 0));
     for (const k of keys.slice(0, keys.length - 500)) delete map[k];
   }
   keepWrite(CARDS_KEY, map);
+  return true;
 }
 
 export function cardFor(address: string): Card | null {
-  const map = keepRead<Record<string, Card & { at: number }>>(CARDS_KEY, {}, isCardMap);
-  return map[address] ?? null;
+  return readCards()[address] ?? null;
 }

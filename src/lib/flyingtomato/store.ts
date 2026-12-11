@@ -29,13 +29,16 @@ import {
   hexToBytes,
   wrapRoot,
 } from "./crypto";
-import { bindIdentity, commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullDrops, pullNotes, syncListing, unbindIdentity, type PresenceHit } from "./directory";
+import { bindIdentity, lastNoteRoute, commitmentMatches, keyCommitment, publishDrop, publishNote, publishPresence, pullDrops, pullNotes, syncListing, unbindIdentity, type PresenceHit } from "./directory";
 import { hasReceipt, markReceipt, opener, pushNews, setOpener, takeNews, touchSeen } from "./delivery";
 import { createDirectoryContent, createMesh, isLabAddress } from "./mesh";
 import { announce, answerInvite as markInvite, askInvite, isPrivate, postDrop, readAnnouncements, readInvites, restoreDrops, silence, takeDrops, type Announcement, type Invite } from "./presence";
 import { claimHandle, formatPhone, readBook, upsertBook } from "./phonebook";
 import { imposterLine, signRoll, systemLine, verifyRoll } from "./keyroll";
-import { phoneFromMnemonic } from "./seed";
+import { childBytes, phoneFromMnemonic } from "./seed";
+import { anchorAddress } from "./direct";
+import { i2pInfo, i2pKeysFrom } from "./i2pkey";
+import { keepRead } from "./keep";
 import { deriveRecord, importRecord, openWalletDat, sealWalletDat, sendNative, type PaymentProof, type WalletHistory } from "./wallets";
 import { rebindThisPhone, assertExportOnPhone, assertLocalVault } from "./vault";
 import { hasPinBox, openPinBox, openPinKey, savePinBox, type PinVerifier } from "./pin";
@@ -371,6 +374,25 @@ function onceNote(id: string, send: () => void) {
   send();
 }
 
+/** Which phrase-derived address is in use. 0 is the one the 24 words alone bring back; Renew on the Node screen bumps it. */
+export const I2P_INDEX_KEY = "flyingtomato.i2p.index.v1";
+
+/**
+ * Gives the router this phone's address as derived from the recovery phrase, like the phone number and the keys.
+ * The router keeps it in app-private storage and rebuilds its session only if it changed.
+ */
+export function anchorFromPhrase(secrets: Pick<SessionSecrets, "mnemonic" | "keyring">): string {
+  const index = keepRead<number>(I2P_INDEX_KEY, 0, (v): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 1000);
+  const material = childBytes(secrets.mnemonic, secrets.keyring, i2pInfo(index), 96);
+  try {
+    return anchorAddress(i2pKeysFrom(material).priv);
+  } catch {
+    return "refused";
+  } finally {
+    material.fill(0);
+  }
+}
+
 function announceSecrets(secrets: SessionSecrets) {
   const root = fingerprint(b64ToBytes(secrets.rsaSpki));
   const phone = phoneFromMnemonic(secrets.mnemonic, secrets.keyring);
@@ -407,6 +429,7 @@ function announceSecrets(secrets: SessionSecrets) {
     { handle: secrets.handle, displayName: secrets.displayName, phone, edSecret: secrets.edSecret, edPub: secrets.edPub, xPub: secrets.xPub, kemPub: secrets.kemPub },
     { xSecret: secrets.xSecret, kemSecret: secrets.kemSecret },
   );
+  anchorFromPhrase(secrets);
   void syncListing(!isPrivate());
   if (!isPrivate()) {
     const hit: PresenceHit = {
@@ -932,7 +955,8 @@ export const useFlyingTomato = create<State>((set, get) => ({
     const hops = path.map((hop) => hop.name);
     const letterId = newId(6);
     if (!peer.xSecret || !peer.kemSecret) {
-      void publishDrop(secrets.edSecret, address, JSON.stringify({ id: letterId, from: me, hops, envelope: returned }));
+      // The chat shows this letter's delivery state (deliveryState); a failure is kept there, not thrown away here.
+      void publishDrop(secrets.edSecret, address, JSON.stringify({ id: letterId, from: me, hops, envelope: returned })).catch(() => undefined);
       const outgoing: StoredLetter = {
         id: letterId,
         kind: "direct",
@@ -1372,8 +1396,10 @@ export const useFlyingTomato = create<State>((set, get) => ({
     const sent = await publishNote(secrets.edSecret, { type: "hello", from: me, fromName: secrets.displayName, to: address });
     set({
       notice: sent
-        ? `Hello sent to ${name} through a container. Waiting for them to accept a chat.`
-        : `Hello to ${name} did not reach a container. Check the Node screen, then try again.`,
+        ? lastNoteRoute() === "phone"
+          ? `Hello delivered to ${name}'s phone. Waiting for them to accept a chat.`
+          : `Hello left for ${name} with a container. They see it when their phone is on.`
+        : `Hello to ${name} did not reach their phone or a container. Try again when they are online.`,
     });
   },
   authorize: (address) => {

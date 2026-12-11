@@ -11,6 +11,7 @@ export function Composer({
 }) {
   const [draft, setDraft] = useState("");
   const [sheet, setSheet] = useState(false);
+  const [warn, setWarn] = useState("");
   const photoRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -18,13 +19,19 @@ export function Composer({
     const input = event.currentTarget;
     const file = input.files?.[0];
     input.value = "";
-    if (!file || file.size > 1_000_000) return;
+    if (!file) return;
+    if (file.size > 1_000_000) {
+      setWarn(`${file.name} is ${(file.size / 1_000_000).toFixed(1)} MB. Files up to 1 MB can be sent.`);
+      return;
+    }
+    setWarn(file.size > 30_000 ? "Files over 30 KB go straight to the other phone, so it needs to be on." : "");
     onFile(file);
     setSheet(false);
   }
 
   return (
     <>
+      {warn ? <p className="px-3 pb-1 text-xs text-muted">{warn}</p> : null}
       {sheet ? (
         <div className="sig-sheet">
           <button type="button" disabled={disabled} onClick={() => photoRef.current?.click()}>

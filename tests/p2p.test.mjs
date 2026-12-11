@@ -1,0 +1,334 @@
+// Two phones, each with its own copy of the app's modules and its own storage, talking phone to phone over the same
+// bridge shape the APK offers (i2pAsk in, __i2pLine out). No container at all, then a container only as the fallback
+// for a phone that is off. Real hybrid X25519 + ML-KEM-768 sealing, real signatures.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..");
+const nodeDir = path.resolve(root, "../flying-tomato-node");
+const haveNode = fs.existsSync(path.join(nodeDir, "server.mjs"));
+
+// ------------------------------------------------------------ the two phones
+
+let active = null;
+const storage = {
+  getItem: (k) => active.store.get(k) ?? null,
+  setItem: (k, v) => void active.store.set(k, String(v)),
+  removeItem: (k) => void active.store.delete(k),
+  key: (i) => [...active.store.keys()][i] ?? null,
+  get length() {
+    return active.store.size;
+  },
+};
+globalThis.localStorage = storage;
+globalThis.sessionStorage = storage;
+
+const data = fs.mkdtempSync(path.join(os.tmpdir(), "ft-p2p-"));
+process.env.TOMATO_DATA = data;
+const CONTAINER = "C".repeat(520);
+fs.writeFileSync(path.join(data, "destination.txt"), CONTAINER);
+const container = haveNode ? await import(path.join(nodeDir, "server.mjs")) : null;
+
+const phones = [];
+const on = (phone) => {
+  active = phone;
+};
+
+globalThis.Tomato = {
+  i2pStatus: () => JSON.stringify({ b32: active.b32, destination: active.dest, anchored: true, anchorError: "", acceptors: 3, present: active.present, error: "" }),
+  i2pPresent: (flag) => {
+    active.present = flag;
+  },
+  i2pAnchor: (priv) => {
+    active.anchor = priv;
+    return "changed";
+  },
+  i2pAsk(ticket, dest, line) {
+    const from = active;
+    const answer = globalThis.__ftDins; // the calling module's resolver, as the page has it at call time
+    from.sent.push(line.slice(0, 9));
+    setImmediate(() => {
+      const target = phones.find((p) => p.dest === dest || p.b32 === dest);
+      let reply = "FT1 unreachable";
+      if (target && !target.off) {
+        on(target);
+        // what I2pNode.answer does before asking the page
+        reply = !target.present && line === "FT1 ping" ? "FT1 away" : target.line(line);
+        on(from);
+      }
+      answer(ticket, reply);
+    });
+  },
+  dinsAsk(ticket, method, _dest, p, body) {
+    const answer = globalThis.__ftDins;
+    setImmediate(async () => {
+      let text;
+      try {
+        if (!container) throw new Error("The container did not answer.");
+        text = JSON.stringify(await container.route(method, new URL(p, "http://x.invalid"), JSON.parse(body || "{}")));
+      } catch (err) {
+        text = JSON.stringify({ error: err.message });
+      }
+      answer(ticket, text);
+    });
+  },
+};
+
+const servers = [];
+test.after(() => Promise.all(servers.map((s) => s.close())));
+
+async function phone(name) {
+  const p = { name, store: new Map(), present: false, off: false, sent: [] };
+  phones.push(p);
+  on(p);
+  const vite = await createServer({ root, configFile: false, resolve: { alias: { "@": path.join(root, "src") } }, server: { middlewareMode: true, hmr: false, watch: null }, appType: "custom", logLevel: "silent", optimizeDeps: { noDiscovery: true } });
+  servers.push(vite);
+  const load = (f) => vite.ssrLoadModule(`/src/lib/flyingtomato/${f}`);
+  p.crypto = await load("crypto.ts");
+  p.dir = await load("directory.ts");
+  p.notes = await load("notes.ts");
+  p.rollup = await load("rollup.ts");
+  p.seeds = await load("seeds.ts");
+  p.i2pkey = await load("i2pkey.ts");
+  p.line = globalThis.__i2pLine; // installed by directory.ts as it loads
+  const keys = p.i2pkey.i2pKeysFrom(new Uint8Array(96).map((_, i) => (i * 13 + name.length * 7 + name.charCodeAt(0)) & 255));
+  p.dest = keys.dest;
+  p.b32 = keys.b32;
+  const k = p.crypto.generateAgreement();
+  p.self = { handle: name, displayName: name.toUpperCase(), phone: name === "alice" ? "5551000001" : name === "bobby" ? "5551000002" : "5551000003", edSecret: k.edSecret, edPub: k.edPub, xPub: k.xPub, kemPub: k.kemPub };
+  p.keys = { xSecret: k.xSecret, kemSecret: k.kemSecret };
+  p.address = `${name}@flyingtomato`;
+  p.signIn = () => {
+    on(p);
+    p.dir.bindIdentity(p.self, p.keys);
+  };
+  p.signOut = () => {
+    on(p);
+    p.dir.unbindIdentity();
+  };
+  return p;
+}
+
+const skip = haveNode ? false : "the sibling flying-tomato-node checkout is not present";
+const A = haveNode ? await phone("alice") : null;
+const B = haveNode ? await phone("bobby") : null;
+const M = haveNode ? await phone("mallory") : null;
+
+test("with no container anywhere, two phones swap keys, introduce themselves and answer each other directly", { skip }, async () => {
+  A.signIn();
+  B.signIn();
+  on(A);
+  assert.deepEqual(A.seeds.homeSeeds(), []);
+
+  // the invite link carries only bobby's .b32.i2p name; one round trip gives each phone the other's signed card
+  const card = await A.dir.exchangeCards(B.b32);
+  assert.equal(card.handle, "bobby");
+  assert.equal(card.direct, B.dest);
+  on(B);
+  assert.equal(B.rollup.cardFor("alice@flyingtomato")?.edPub, A.self.edPub, "bobby learned alice's card in the same round trip");
+  assert.equal(B.rollup.cardFor("alice@flyingtomato")?.direct, A.dest);
+
+  on(A);
+  assert.equal(await A.dir.publishNote(A.self.edSecret, { type: "hello", from: A.address, fromName: "Alice", to: B.address }), true);
+  on(B);
+  const notes = await B.dir.pullNotes(B.address);
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].type, "hello");
+  assert.equal(notes[0].peer.direct, A.dest);
+
+  assert.equal(await B.dir.publishNote(B.self.edSecret, { type: "hello-yes", from: B.address, fromName: "Bobby", to: A.address }), true);
+  on(A);
+  const back = await A.dir.pullNotes(A.address);
+  assert.deepEqual(back.map((n) => n.type), ["hello-yes"]);
+
+  // mail drops take the same path
+  await A.dir.publishDrop(A.self.edSecret, B.address, JSON.stringify({ id: "m1", body: "sealed elsewhere" }));
+  on(B);
+  assert.deepEqual(await B.dir.pullDrops(B.address), [JSON.stringify({ id: "m1", body: "sealed elsewhere" })]);
+  assert.equal(fs.readdirSync(data).includes("mailbox") ? fs.readdirSync(path.join(data, "mailbox")).length : 0, 0, "nothing touched a container");
+});
+
+test("asking the phone itself who is online: on, signed out, or off", { skip }, async () => {
+  on(A);
+  assert.equal(await A.dir.pingAddress(B.address), "online");
+  B.signOut();
+  on(A);
+  assert.equal(await A.dir.pingAddress(B.address), "away");
+  B.off = true;
+  on(A);
+  assert.equal(await A.dir.pingAddress(B.address), "unreachable");
+  B.off = false;
+  B.signIn();
+  on(A);
+  assert.equal(await A.dir.pingAddress("nobody@flyingtomato"), "no-direct");
+});
+
+test("a note that reaches a locked phone is kept sealed and read at the next sign-in", { skip }, async () => {
+  B.signOut();
+  on(A);
+  assert.equal(await A.dir.publishNote(A.self.edSecret, { type: "hello", from: A.address, fromName: "Alice", to: B.address }), true);
+  on(B);
+  assert.equal(B.notes.inboxSize(), 1);
+  const held = B.store.get("flyingtomato.notes.inbox.v1");
+  assert.ok(held && !held.includes("hello"), "the held item is ciphertext");
+  B.signIn();
+  const notes = await B.dir.pullNotes(B.address);
+  assert.equal(notes.length, 1);
+  assert.equal(B.notes.inboxSize(), 0);
+});
+
+test("a phone that is off gets the note through a container, and an item that comes both ways is read once", { skip }, async () => {
+  on(A);
+  A.seeds.addSeed(CONTAINER, "test");
+  on(B);
+  B.seeds.addSeed(CONTAINER, "test");
+  await B.dir.syncListing(false); // private: findable only by exact name or number, and its mailbox is live
+  B.off = true;
+  on(A);
+  assert.equal(await A.dir.publishNote(A.self.edSecret, { type: "hello", from: A.address, fromName: "Alice", to: B.address }), true);
+  assert.ok(fs.readdirSync(path.join(data, "mailbox")).length > 0, "the container holds it");
+  B.off = false;
+  B.signOut(); // a fresh sign-in reads at once; otherwise reads are spaced 7 seconds apart
+  B.signIn();
+  const notes = await B.dir.pullNotes(B.address);
+  assert.equal(notes.length, 1);
+
+  // one signed wire item, delivered directly and also left in the mailbox: taken once
+  on(A);
+  const peer = { edPub: B.self.edPub, xPub: B.self.xPub, kemPub: B.self.kemPub, home: [CONTAINER] };
+  const sealer = { seal: (plain, x, kem) => A.crypto.sealHybrid(plain, x, kem), open: () => "" };
+  const text = A.notes.wireFor({ ...A.self, ...A.keys }, peer, "n", JSON.stringify({ type: "hello", from: A.address, fromName: "Alice", to: B.address }), sealer);
+  const { stripe } = await import(path.join(nodeDir, "swarm.mjs"));
+  const { minePow } = await import(path.join(nodeDir, "contract.mjs"));
+  for (const cell of stripe(new TextEncoder().encode(text))) await container.route("POST", new URL("http://x.invalid/v1/mailbox"), { to: B.self.edPub, cell: Buffer.from(cell).toString("hex"), pow: minePow(cell) });
+  on(B);
+  assert.equal(B.line(`FT1 wire ${text}`), "FT1 accepted");
+  assert.equal(B.line(`FT1 wire ${text}`), "FT1 accepted", "a resend is acknowledged, not stored twice");
+  B.dir.unbindIdentity();
+  B.dir.bindIdentity(B.self, B.keys);
+  const once = await B.dir.pullNotes(B.address);
+  assert.equal(once.length, 1);
+});
+
+test("with no container and the phone off, the sender is told plainly", { skip }, async () => {
+  on(A);
+  A.seeds.removeSeed(CONTAINER);
+  on(A);
+  // a card for bobby that names no container
+  A.rollup.rememberCard({ ...A.rollup.cardFor(B.address), home: [] });
+  B.off = true;
+  assert.equal(await A.dir.publishNote(A.self.edSecret, { type: "hello", from: A.address, fromName: "Alice", to: B.address }), false);
+  B.off = false;
+});
+
+test("a forged or stolen card is refused, and a known name keeps its first key", { skip }, async () => {
+  M.signIn();
+  on(M);
+  // mallory claims to be bobby, signed with her own key: alice already knows bobby, so the card is not taken
+  const fake = M.rollup.buildCard({ ...M.self, handle: "bobby" });
+  const signed = M.rollup.signCard(fake, M.self.edSecret);
+  on(A);
+  assert.equal(A.line(`FT1 card ${signed}`), "FT1 refused");
+  assert.equal(A.rollup.cardFor(B.address).edPub, B.self.edPub);
+
+  // a card edited after signing does not open
+  const real = JSON.parse(M.rollup.signCard(M.rollup.buildCard(M.self), M.self.edSecret));
+  real.card.displayName = "Someone Else";
+  assert.equal(A.line(`FT1 card ${JSON.stringify(real)}`), "FT1 refused");
+
+  // a wire item addressed to someone else, or signed by the wrong key, is refused
+  on(M);
+  const peer = { edPub: B.self.edPub, xPub: B.self.xPub, kemPub: B.self.kemPub, home: [] };
+  const sealer = { seal: (plain, x, kem) => M.crypto.sealHybrid(plain, x, kem), open: () => "" };
+  const forB = M.notes.wireFor({ ...M.self, ...M.keys }, peer, "n", "{}", sealer);
+  on(A);
+  assert.equal(A.line(`FT1 wire ${forB}`), "FT1 refused");
+  const forged = JSON.parse(forB);
+  forged.to = A.self.edPub;
+  assert.equal(A.line(`FT1 wire ${JSON.stringify(forged)}`), "FT1 refused");
+});
+
+test("the phrase-anchored address is handed to the router and is the same for the same phrase", { skip }, async () => {
+  on(A);
+  const seed = await servers[0].ssrLoadModule("/src/lib/flyingtomato/seed.ts");
+  const phrase = await servers[0].ssrLoadModule("/src/lib/flyingtomato/phrase.ts");
+  const pair = phrase.createMnemonic();
+  const words = pair.phrase ?? pair.mnemonic;
+  const ring = pair.keyring ?? "";
+  const one = A.i2pkey.i2pKeysFrom(seed.childBytes(words, ring, A.i2pkey.i2pInfo(0), 96));
+  const two = A.i2pkey.i2pKeysFrom(seed.childBytes(words, ring, A.i2pkey.i2pInfo(0), 96));
+  const next = A.i2pkey.i2pKeysFrom(seed.childBytes(words, ring, A.i2pkey.i2pInfo(1), 96));
+  // the same 24 words give the same phone number too: both are anchors of the phrase
+  assert.equal(seed.phoneFromMnemonic(words, ring), seed.phoneFromMnemonic(words, ring));
+  assert.equal(one.b32, two.b32);
+  assert.notEqual(one.b32, next.b32);
+});
+
+test("a file too large for one item crosses phone to phone in signed parts and arrives whole", { skip }, async () => {
+  B.off = false;
+  B.signIn();
+  on(A);
+  A.dir.unbindIdentity();
+  A.dir.bindIdentity(A.self, A.keys);
+  const body = JSON.stringify({ id: "file1", from: A.address, hops: [], envelope: { ct: "ab".repeat(110_000) } });
+  await A.dir.publishDrop(A.self.edSecret, B.address, body);
+  assert.equal(A.dir.deliveryState("file1").state, "phone");
+  on(B);
+  B.dir.unbindIdentity();
+  B.dir.bindIdentity(B.self, B.keys);
+  assert.deepEqual(await B.dir.pullDrops(B.address), [body]);
+  assert.deepEqual(B.notes.partsWaiting(), []);
+});
+
+test("a large file for someone with no direct address is refused plainly and marked not sent", { skip }, async () => {
+  on(A);
+  const card = A.rollup.cardFor(B.address);
+  const { direct, ...withoutDirect } = card;
+  A.rollup.rememberCard({ ...withoutDirect, roll: card.roll });
+  const body = JSON.stringify({ id: "file2", from: A.address, hops: [], envelope: { ct: "cd".repeat(40_000) } });
+  await assert.rejects(A.dir.publishDrop(A.self.edSecret, B.address, body), /phone to phone/);
+  assert.equal(A.dir.deliveryState("file2").state, "failed");
+  A.rollup.rememberCard({ ...card, direct });
+});
+
+test("a message to a phone that is off waits in the outbox and goes when it is back", { skip }, async () => {
+  on(A);
+  B.off = true;
+  const body = JSON.stringify({ id: "later1", from: A.address, hops: [], envelope: { ct: "ef" } });
+  await A.dir.publishDrop(A.self.edSecret, B.address, body);
+  assert.equal(A.dir.deliveryState("later1").state, "waiting");
+  assert.equal(A.dir.outboxHas("later1"), true);
+  B.off = false;
+  await A.dir.flushOutbox(true);
+  assert.equal(A.dir.deliveryState("later1").state, "phone");
+  assert.equal(A.dir.outboxCount(), 0);
+  on(B);
+  B.dir.unbindIdentity();
+  B.dir.bindIdentity(B.self, B.keys);
+  assert.deepEqual(await B.dir.pullDrops(B.address), [body]);
+});
+
+test("chat mail and private-room lines read in the same pulse each reach their own reader", { skip }, async () => {
+  on(A);
+  const mail = JSON.stringify({ id: "mix1", from: A.address, hops: [], envelope: { ct: "01" } });
+  const room = JSON.stringify({ thread: "room-7", envelope: { ct: "02" } });
+  const other = JSON.stringify({ thread: "room-8", envelope: { ct: "03" } });
+  await A.dir.publishDrop(A.self.edSecret, B.address, mail);
+  await A.dir.publishDrop(A.self.edSecret, B.address, room);
+  await A.dir.publishDrop(A.self.edSecret, B.address, other);
+  assert.equal(await A.dir.publishNote(A.self.edSecret, { type: "hello", from: A.address, fromName: "Alice", to: B.address }), true);
+  on(B);
+  B.dir.unbindIdentity();
+  B.dir.bindIdentity(B.self, B.keys);
+  const [notes, drops] = await Promise.all([B.dir.pullNotes(B.address), B.dir.pullDrops(B.address)]);
+  assert.equal(notes.length, 1, "the note and the drops came from one read");
+  assert.deepEqual(drops, [mail]);
+  assert.deepEqual(await B.dir.pullRoomDrops(B.address, "room-7"), [room]);
+  assert.deepEqual(await B.dir.pullRoomDrops(B.address, "room-8"), [other]);
+});

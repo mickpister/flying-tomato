@@ -30,6 +30,14 @@
       "id": "D3",
       "text": "Features not yet ported to the container (forum, market, live, lines, book, storm, calls) report 'needs a container over I2P' instead of falling back to clearnet.",
       "by": "zero-leak rule"
+    },
+    {
+      "id": "D4",
+      "text": "The phone's I2P address is derived from the recovery phrase (HKDF info allium/i2p/v1[/n]) like the phone number and keys, so restoring the 24 words restores reachability. Layout verified against i2pd 2.49."
+    },
+    {
+      "id": "D5",
+      "text": "SAM accepts use SILENT=false on both sides: a silent accept sends no status line (verified on i2pd 2.49). The caller's destination line is read and discarded."
     }
   ],
   "phases": [
@@ -76,7 +84,12 @@
     {
       "id": "P8",
       "name": "Optional container, phone-first P2P, RSAC via DINS, keyring certifications, mirror cross-check",
-      "status": "pending (directive 7)"
+      "status": "partial: phone-first P2P done (phrase-anchored address, direct notes/drops/files, outbox, delivery states); keyring certifications, RSAC, mirror manifest pending"
+    },
+    {
+      "id": "P9",
+      "name": "One invite opens every channel; mutual cross-signed certificates in a persistent keyring; bandwidth-adaptive transfer with no fixed caps",
+      "status": "pending (directive 8)"
     }
   ],
   "changes": [
@@ -91,9 +104,10 @@
     "Wallet RPC, price, swap and NFT fetches are clearnet (about 60 URLs). Needs a container egress design. Out of scope until introduction is solid.",
     "Android APK cannot be built here without the Android SDK. Java is compile-checked only where stubs allow.",
     "Unreviewed in depth: crypto.ts, ratchet.ts, wallets.ts, uniswap.ts, phrase.ts, ceremony.tsx, DeviceAnchor.java, mirror.mjs.",
-    "Phone I2pNode destination is still TRANSIENT; direct peer-to-peer notes not yet built.",
     "Container keyring holds public keys only. Obfuscated bytecode is not a security boundary, so secrecy rests on private keys never leaving the phone.",
-    "Phone tests: tests/discovery.test.mjs (9) and tests/app.test.mjs (3, real hybrid cipher through Vite) pass; Java MainActivity and I2pNode not compiled here."
+    "Phone tests: tests/discovery.test.mjs (9) and tests/app.test.mjs (3, real hybrid cipher through Vite) pass; Java MainActivity and I2pNode not compiled here.",
+    "Streams between two routers were not exercised here: an offline i2pd cannot reach its own lease sets. Session creation, key layout and accept semantics were.",
+    "Large files are capped at 1 MB and travel in 30 KB parts held in WebView storage; P9 replaces fixed caps with measured throughput and storage."
   ],
-  "next": "P8 in order: persistent phone destination + direct notes with container fallback; keyring certifications on /v1/keys; RSAC capability tokens accepted by assertAdmin; seed id manifest for mirror cross-check; then remaining Tier-1 modules."
+  "next": "P9: cross-signed certificates on accept, keyring persistence (phone vault, optional container copy via /v1/keys), auto-open of all channels after one accepted invite; adaptive part size and concurrency; then RSAC and mirror manifest."
 }

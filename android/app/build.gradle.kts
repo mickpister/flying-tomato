@@ -52,4 +52,8 @@ android {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
+    // Plain-JVM tests for the bridge's wire rules (./gradlew testPhoneDebugUnitTest). org.json is stubbed in
+    // android.jar for unit tests, so the real one is added for them only.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

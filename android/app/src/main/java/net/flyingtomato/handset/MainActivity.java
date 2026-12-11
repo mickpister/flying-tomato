@@ -244,6 +244,17 @@ public class MainActivity extends Activity {
             runOnUiThread(
                     () -> {
                         try {
+                            if (Build.VERSION.SDK_INT < 29) {
+                                // MediaStore.Downloads is Android 10+. Before that, the app's own downloads folder needs no permission.
+                                java.io.File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                                if (dir == null || (!dir.mkdirs() && !dir.isDirectory())) throw new IllegalStateException("no folder");
+                                String safe = name == null ? "flyingtomato.txt" : name.replaceAll("[^A-Za-z0-9._-]", "_");
+                                try (OutputStream out = new java.io.FileOutputStream(new java.io.File(dir, safe))) {
+                                    out.write(text.getBytes(StandardCharsets.UTF_8));
+                                }
+                                Toast.makeText(MainActivity.this, "Saved in Flying Tomato's Downloads folder", Toast.LENGTH_LONG).show();
+                                return;
+                            }
                             ContentValues values = new ContentValues();
                             values.put(MediaStore.Downloads.DISPLAY_NAME, name);
                             values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
@@ -462,6 +473,40 @@ public class MainActivity extends Activity {
                                     }
                                 });
                     });
+        }
+
+        /**
+         * One line to another phone, peer to peer, with no container in between. The answer arrives as
+         * window.__ftDins(ticket, text), the same way container answers do.
+         */
+        @JavascriptInterface
+        public void i2pAsk(String ticket, String dest, String line) {
+            final String id = ticket == null ? "" : ticket;
+            if (!id.matches("[A-Za-z0-9_.-]{1,64}")) return;
+            dinsPool.execute(
+                    () -> {
+                        String reply = seeds.leaves(line) ? "FT1 refused" : i2p.ask(dest, line);
+                        runOnUiThread(
+                                () -> {
+                                    if (webView != null) {
+                                        webView.evaluateJavascript(
+                                                "window.__ftDins&&window.__ftDins(" + JSONObject.quote(id) + "," + JSONObject.quote(reply) + ")",
+                                                null);
+                                    }
+                                });
+                    });
+        }
+
+        /** The phrase-anchored I2P key, so restoring the 24 words restores this phone's address. */
+        @JavascriptInterface
+        public String i2pAnchor(String priv) {
+            return i2p.anchor(priv);
+        }
+
+        /** Signed in or not. While nobody is signed in, a ping is answered "away". */
+        @JavascriptInterface
+        public void i2pPresent(boolean on) {
+            i2p.setPresent(on);
         }
 
         @JavascriptInterface

@@ -4,14 +4,14 @@ import { ArrowLeftRight, ArrowUpFromLine, Bell, BookOpen, Globe, Images, KeyRoun
 import type { ViewId } from "@/lib/flyingtomato/types";
 import { setDesk, useDesk, type Desk } from "@/lib/flyingtomato/desk";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
-import { searchDirectory } from "@/lib/flyingtomato/directory";
+import { exchangeCards, searchDirectory } from "@/lib/flyingtomato/directory";
+import { canSayDirect } from "@/lib/flyingtomato/direct";
 import { cardFor, tokens } from "@/lib/flyingtomato/rollup";
 import { touchSeen } from "@/lib/flyingtomato/delivery";
 import { setBlocked, subscribePresence } from "@/lib/flyingtomato/presence";
 import { finishPhantomRedirect } from "@/lib/flyingtomato/external-wallets";
 import { parseInviteLink } from "./people";
 import { faultText, recordFault } from "@/lib/flyingtomato/fault";
-import { assertClear } from "@/lib/flyingtomato/vault";
 import { Button } from "./ui";
 import { Ceremony } from "./ceremony";
 import { Discover } from "./discover";
@@ -433,8 +433,12 @@ function Shell() {
     pulse();
     const id = window.setInterval(pulse, 4000);
     const stop = subscribePresence(refresh);
+    // Something came straight from another phone: read it now, not at the next pulse.
+    const now = () => pulse();
+    window.addEventListener("tomato-inbound", now);
     return () => {
       window.clearInterval(id);
+      window.removeEventListener("tomato-inbound", now);
       stop();
     };
   }, [pulse, refresh]);
@@ -601,32 +605,24 @@ function LinkAsk() {
             setNote("Open your account first.");
             return;
           }
-          if (link.i) {
-            const bridge = (window as unknown as { Tomato?: { i2pConnect?: (name: string, line: string) => string } }).Tomato;
-            if (!bridge?.i2pConnect) {
-              setNote("");
-            } else {
-              const hello = `FT1 hello @${secrets.handle}`;
-              try {
-                assertClear(hello);
-              } catch (err) {
-                setNote(err instanceof Error ? err.message : "The recovery phrase stays on this phone.");
-                return;
-              }
-              const reply = bridge.i2pConnect(link.i, hello);
-              if (reply && !reply.includes("accepted")) setNote("");
-            }
+          const want = link.p.replace(/\D/g, "");
+          let wantToken = "";
+          try {
+            wantToken = want ? tokens("p", want).token : "";
+          } catch {
+            setNote("That number is not a Flying Tomato number.");
+            return;
           }
+          const viaContainers = () =>
           void searchDirectory(link.u).then((rows) => {
             const hit = rows.find((row) => row.handle.toLowerCase() === link.u.toLowerCase());
-            const want = link.p.replace(/\D/g, "");
             if (!hit) {
               setNote("That name is not online.");
               return;
             }
             // the container never holds numbers, so compare blinded tokens: the card's against the link's
             const theirs = cardFor(hit.address)?.tp;
-            if (want && theirs && theirs !== tokens("p", want).token) {
+            if (wantToken && theirs && theirs !== wantToken) {
               setNote("That number does not match this name.");
               return;
             }
@@ -634,6 +630,27 @@ function LinkAsk() {
             void introduce(hit.address, hit.displayName || link.n);
             setLink(null);
           });
+          // Phone to phone first: the link carries the inviter's own I2P address, so no container is needed.
+          if (link.i && canSayDirect()) {
+            setNote("Reaching that phone directly.");
+            void exchangeCards(link.i)
+              .then((card) => {
+                if (card.handle !== link.u.toLowerCase().replace(/^@/, "") || (wantToken && card.tp !== wantToken)) {
+                  setNote("That phone answered with a different name or number.");
+                  return;
+                }
+                const address = `${card.handle}@flyingtomato`;
+                touchSeen(address, Date.now());
+                void introduce(address, card.displayName || link.n);
+                setLink(null);
+              })
+              .catch((err: unknown) => {
+                setNote(`${err instanceof Error ? err.message : "That phone did not answer."} Trying containers.`);
+                viaContainers();
+              });
+            return;
+          }
+          viaContainers();
         }}
       >
         Yes

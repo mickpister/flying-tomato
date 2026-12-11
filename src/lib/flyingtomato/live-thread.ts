@@ -1,5 +1,5 @@
 import { openHybrid, sealHybrid } from "./crypto";
-import { publishDrop, publishLine, publishLive, pullDrops, pullLines, pullLive, type LiveCard, type LiveLine } from "./directory";
+import { publishDrop, publishLine, publishLive, pullLines, pullLive, pullRoomDrops, type LiveCard, type LiveLine } from "./directory";
 import { readBook } from "./phonebook";
 
 const KEY = "tomato.threads.v1";
@@ -180,7 +180,7 @@ export async function takePublic(room: ThreadRoom): Promise<ThreadRoom> {
 }
 
 export async function takePrivate(room: ThreadRoom, mine: { address: string; xSecret: string; kemSecret: string }): Promise<ThreadRoom> {
-  const bodies = await pullDrops(mine.address);
+  const bodies = await pullRoomDrops(mine.address, room.id);
   let next = room;
   for (const body of bodies) {
     try {
