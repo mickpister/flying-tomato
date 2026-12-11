@@ -11,6 +11,7 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { LIMITS, isHex } from "./contract.mjs";
 import { isRecord } from "./keep.ts";
 import { TransportError, ticketCall } from "./transport.ts";
+import { noteRtt } from "./bandwidth.ts";
 
 export type Purpose = "call" | "fetch";
 export type Hello = { v: 1; from: string; to: string; purpose: Purpose; ts: number; subject?: string; sig: string };
@@ -82,7 +83,34 @@ export class Stream {
     for (const line of this.early.splice(0)) onLine(line);
   }
 
+  /** Smoothed round-trip time in ms, from "FT1 rtt-ping" and its pong. 0 until measured. */
+  rtt = 0;
+  /** Mean deviation of the round-trip time, in ms. */
+  rttVar = 0;
+
+  /** Sends a timed ping; the other end answers it inside deliver(), whatever else it is doing on this stream. */
+  ping(): boolean {
+    return this.send(`FT1 rtt-ping ${Date.now()}`);
+  }
+
   deliver(line: string): void {
+    if (line.startsWith("FT1 rtt-")) {
+      const ping = /^FT1 rtt-ping (\d{1,16})$/.exec(line);
+      if (ping) {
+        this.send(`FT1 rtt-pong ${ping[1]}`);
+        return;
+      }
+      const pong = /^FT1 rtt-pong (\d{1,16})$/.exec(line);
+      if (pong) {
+        const sample = Date.now() - Number(pong[1]);
+        if (sample >= 0 && sample < 60_000) {
+          this.rttVar = this.rtt ? 0.75 * this.rttVar + 0.25 * Math.abs(this.rtt - sample) : sample / 2;
+          this.rtt = this.rtt ? 0.875 * this.rtt + 0.125 * sample : sample;
+          noteRtt(sample);
+        }
+        return;
+      }
+    }
     if (this.ready) this.onLine(line);
     else if (this.early.length < 256) this.early.push(line);
   }
