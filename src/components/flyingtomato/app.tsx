@@ -568,6 +568,14 @@ function LinkAsk() {
           .catch(() => undefined);
         return;
       }
+      if (/^dins:/i.test(raw.trim())) {
+        // dins://name.tomato from another app or a page: land on the person in People, where it resolves.
+        const query = raw.trim();
+        sessionStorage.setItem("tomato.search", query);
+        window.dispatchEvent(new CustomEvent("tomato-search", { detail: query }));
+        useFlyingTomato.getState().setView("discover");
+        return;
+      }
       const parsed = parseInviteLink(raw);
       if (!parsed) return;
       sessionStorage.setItem("tomato.search", parsed.query);
