@@ -79,6 +79,19 @@ Not verified: a real `i2pd`; Java compile of `MainActivity`/`I2pNode`; the commi
 
 Verified: phone `npm run test:ft` 45 pass; container `npm test` 22 pass; JUnit 9 pass; API-26 compile shows only the expected guarded sites.
 
+## Release 0.1.0 (versioning baseline)
+
+The app and the container now carry one release number. `protocol.mjs` `VERSION` stays `"0.01"`: it is a wire constant, not a release number.
+
+| File | Change |
+|---|---|
+| `package.json` (both repos) | `"version": "0.1.0"` (was unset). |
+| `android/app/build.gradle.kts` | `versionName` `"0.01"` to `"0.1.0"`, `versionCode` 1 to 2. |
+| `ANCHOR.json` | `"release": "0.1.0"`. |
+| `tests/version.test.mjs` (both repos, new) | Fails if the phone package version, the container package version, the Android `versionName` and the anchor release differ, or if `protocol.mjs` `VERSION` is not `"0.01"`. |
+
+Covers the branch up to phone `74d8300` and container `5c73ec0`.
+
 ## Restore, screen lock, workers, READMEs (items 25, 28, 29, 30, 37, 38, 39, 75, 116, 117, 142)
 
 | Area | Change |
