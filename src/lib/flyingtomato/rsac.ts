@@ -18,7 +18,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { RSAC, capabilityBodyHash, lines } from "./contract.mjs";
 import { isArrayOf, isRecord, keepRead, keepWrite } from "./keep.ts";
-import { ask } from "./transport";
+import { ask } from "./transport.ts";
 
 export const RSAC_INFO = RSAC.info;
 export type Scope = "health" | "seeds" | "swarm-size" | "names" | "mirror" | "export" | "join" | "enroll";
