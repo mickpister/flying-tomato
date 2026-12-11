@@ -39,6 +39,8 @@ import { childBytes, phoneFromMnemonic } from "./seed";
 import { anchorAddress } from "./direct";
 import { i2pInfo, i2pKeysFrom } from "./i2pkey";
 import { keepRead } from "./keep";
+import { KEYRING_INFO, acceptCertOfMe, bindKeyring, entryFor, signContact, unbindKeyring } from "./keyring";
+import { cardFor } from "./rollup";
 import { deriveRecord, importRecord, openWalletDat, sealWalletDat, sendNative, type PaymentProof, type WalletHistory } from "./wallets";
 import { rebindThisPhone, assertExportOnPhone, assertLocalVault } from "./vault";
 import { hasPinBox, openPinBox, openPinKey, savePinBox, type PinVerifier } from "./pin";
@@ -376,6 +378,13 @@ function onceNote(id: string, send: () => void) {
 
 /** Which phrase-derived address is in use. 0 is the one the 24 words alone bring back; Renew on the Node screen bumps it. */
 export const I2P_INDEX_KEY = "flyingtomato.i2p.index.v1";
+let sessionOpenFor = "";
+
+function closeSession() {
+  sessionOpenFor = "";
+  unbindKeyring();
+  unbindIdentity();
+}
 
 /**
  * Gives the router this phone's address as derived from the recovery phrase, like the phone number and the keys.
@@ -429,7 +438,17 @@ function announceSecrets(secrets: SessionSecrets) {
     { handle: secrets.handle, displayName: secrets.displayName, phone, edSecret: secrets.edSecret, edPub: secrets.edPub, xPub: secrets.xPub, kemPub: secrets.kemPub },
     { xSecret: secrets.xSecret, kemSecret: secrets.kemSecret },
   );
-  anchorFromPhrase(secrets);
+  if (sessionOpenFor !== secrets.edPub) {
+    // Once per sign-in: both derive keys from the phrase, which is too slow for every pulse.
+    sessionOpenFor = secrets.edPub;
+    anchorFromPhrase(secrets);
+    const ringKey = childBytes(secrets.mnemonic, secrets.keyring, KEYRING_INFO);
+    try {
+      bindKeyring(ringKey, { edSecret: secrets.edSecret, edPub: secrets.edPub, xPub: secrets.xPub, kemPub: secrets.kemPub, handle: secrets.handle });
+    } finally {
+      ringKey.fill(0);
+    }
+  }
   void syncListing(!isPrivate());
   if (!isPrivate()) {
     const hit: PresenceHit = {
@@ -617,6 +636,12 @@ function present(body: string): { body: string; file?: ChatMessage["file"] } {
   }
 }
 
+/** The keys in a chat card must be the keys this phone already verified for that name, through a container or a swap. */
+function sameAsFound(card: Announcement): boolean {
+  const found = cardFor(card.address);
+  return !found || (found.edPub === card.edPub && found.xPub === card.xPub && found.kemPub === card.kemPub);
+}
+
 function rememberPeer(set: (partial: Record<string, unknown>) => void, get: () => State, card: Announcement): boolean {
   const secrets = get().secrets;
   if (!secrets || isLabAddress(card.address)) return false;
@@ -625,6 +650,9 @@ function rememberPeer(set: (partial: Record<string, unknown>) => void, get: () =
     ? { address: hit.address, handle: hit.handle, displayName: hit.displayName, at: hit.at, commitment: keyCommitment(hit.xPub, hit.kemPub, hit.edPub) }
     : undefined;
   if (!commitmentMatches(card, presence) || !verifyRoll(card.edPub, card.phone ?? "", card.roll ?? 0, card.xPub, card.kemPub, card.rollSig ?? "")) return false;
+  if (!sameAsFound(card)) return false;
+  // A contact already in the keyring keeps its key: a different one comes back to the person as a key change.
+  if (!signContact(card.address, { edPub: card.edPub, xPub: card.xPub, kemPub: card.kemPub, handle: card.handle })) return false;
   const { peers, relays, letters, circles, roster } = get();
   const nextPeers = withCard(peers, card).map((peer) => (peer.address === card.address ? { ...peer, trusted: true } : peer));
   writeJson(MESH_KEY, { relays, peers: nextPeers });
@@ -887,7 +915,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     pinHold = null;
     const address = get().profile?.address;
     if (address) silence(address);
-    unbindIdentity();
+    closeSession();
     set({
       phase: "locked",
       secrets: null,
@@ -903,7 +931,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
     pinHold = null;
     const address = get().profile?.address;
     if (address) silence(address);
-    unbindIdentity();
+    closeSession();
     localStorage.removeItem(VAULT_KEY);
     const mesh = loadMesh();
     const content = createDirectoryContent();
@@ -1292,7 +1320,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
                 });
               });
               onceNote(`ready-out-${note.from}`, () => {
-                void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: note.from });
+                void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: note.from, cert: entryFor(note.from)?.issued });
               });
             } else {
               askInvite({
@@ -1310,6 +1338,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
             pushNews(`${note.fromName} declined the key exchange.`);
           } else if (note.type === "ready") {
             touchSeen(note.from);
+            if (note.cert) acceptCertOfMe(note.from, note.cert);
             const seated = get().peers.find((peer) => peer.address === note.from && peer.trusted);
             if (seated) {
               const { letters, circles } = get();
@@ -1481,6 +1510,8 @@ export const useFlyingTomato = create<State>((set, get) => ({
         set({ invites: readInvites(), notice: "Those keys did not check out. Nothing was saved." });
         return;
       }
+      // The person said yes to these keys, so they replace whatever was on file, and are signed afresh.
+      const cert = signContact(invite.from, { edPub: invite.card.edPub, xPub: invite.card.xPub, kemPub: invite.card.kemPub, handle: invite.card.handle }, { replace: true });
       const { peers, relays, letters, circles, roster } = get();
       const nextPeers = withCard(peers, invite.card).map((peer) => (peer.address === invite.from ? { ...peer, trusted: true } : peer));
       writeJson(MESH_KEY, { relays, peers: nextPeers });
@@ -1499,7 +1530,7 @@ export const useFlyingTomato = create<State>((set, get) => ({
         notice: `You accepted @${invite.card.handle}. The chat is open.`,
         view: "mail",
       });
-      void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: invite.from });
+      void publishNote(secrets.edSecret, { type: "ready", from: me, fromName: secrets.displayName, to: invite.from, cert: cert ?? undefined });
       return;
     }
     const card = publicCard(secrets);

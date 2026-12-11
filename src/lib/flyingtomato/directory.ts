@@ -16,6 +16,7 @@ import { TransportError } from "./transport";
 import { beat, buildCard, cardFor, commitmentOf, find, openSignedCard, publish, rememberCard, signCard, type Card, type Outcome, type Self } from "./rollup";
 import { directEnabled, installInbound, myDestination, pingPeer, sayDirect, setPresent, type PingResult } from "./direct";
 import { keepRead, keepWrite } from "./keep";
+import { consistent } from "./keyring";
 import { acceptDirect, pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
@@ -59,6 +60,8 @@ export type NetNote = {
   card?: Announcement;
   /** The sender's public discovery card, so the person who answers knows which container reaches them. No phone number. */
   peer?: Card;
+  /** On "ready": the sender's signature over the receiver's keys (keyring.ts). */
+  cert?: unknown;
 };
 
 function nostrSecret(edSecretHex: string): Uint8Array {
@@ -744,6 +747,7 @@ installInbound({
     if (!bound) return null;
     const card = openSignedCard(raw);
     if (!card || card.edPub === bound.self.edPub) return null;
+    if (!consistent(`${card.handle}@flyingtomato`, card)) return null; // a contact's key never changes by a swap
     if (!rememberCard(card, { pin: true })) return null;
     tell(`@${card.handle} swapped keys with you directly.`);
     wake();
@@ -1070,6 +1074,7 @@ export async function exchangeCards(target: string): Promise<Card> {
   }
   const card = openSignedCard(raw);
   if (!card) throw new TransportError("bad-reply", "That phone's card did not check.");
+  if (!consistent(`${card.handle}@flyingtomato`, card)) throw new TransportError("refused", `@${card.handle} answered with keys that differ from the ones you both signed.`);
   if (!rememberCard(card, { pin: true })) throw new TransportError("refused", `A different key is already known for @${card.handle}.`);
   return card;
 }

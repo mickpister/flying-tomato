@@ -5,6 +5,7 @@ import type { ChatFile, Circle, Peer } from "@/lib/flyingtomato/types";
 import { isOnline, readAnnouncements, readBlocked } from "@/lib/flyingtomato/presence";
 import { hasReceipt, opener, seenAt } from "@/lib/flyingtomato/delivery";
 import { deliveryState, outboxHas, sendNow } from "@/lib/flyingtomato/directory";
+import { standing } from "@/lib/flyingtomato/keyring";
 import { PeopleSearch } from "./people";
 import { Composer } from "./composer";
 import { Button, Card, TextField, clock } from "./ui";
@@ -169,6 +170,7 @@ export function MailView() {
               <div>
                 <strong>{thread.title}</strong>
                 <p className="sig-phone">{thread.subtitle}</p>
+                {circle ? null : <Signed address={thread.id} />}
               </div>
             </div>
             {circle && secrets ? <EpochNote circle={circle} peers={peers.filter((p) => p.trusted)} /> : null}
@@ -217,6 +219,13 @@ export function MailView() {
       ) : null}
     </div>
   );
+}
+
+/** Whether both phones have signed each other's keys for this chat. */
+function Signed({ address }: { address: string }) {
+  const level = standing(address);
+  if (level === "none") return null;
+  return <p className="sig-phone">{level === "mutual" ? "Keys signed by both of you" : "You signed their keys · waiting for theirs"}</p>;
 }
 
 /** Where an outgoing message is, from this phone's own records: the other side's receipt, or how far it got. */

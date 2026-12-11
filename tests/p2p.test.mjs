@@ -332,3 +332,77 @@ test("chat mail and private-room lines read in the same pulse each reach their o
   assert.deepEqual(await B.dir.pullRoomDrops(B.address, "room-7"), [room]);
   assert.deepEqual(await B.dir.pullRoomDrops(B.address, "room-8"), [other]);
 });
+
+// ------------------------------------------------- the screens' own flow
+
+test("one hello and one Yes open the chat on both phones, with each phone's keys signed by the other", { skip }, async () => {
+  const people = [];
+  for (const [p, server] of [[A, servers[0]], [B, servers[1]]]) {
+    on(p);
+    const store = await server.ssrLoadModule("/src/lib/flyingtomato/store.ts");
+    const phrase = await server.ssrLoadModule("/src/lib/flyingtomato/phrase.ts");
+    const crypto = await server.ssrLoadModule("/src/lib/flyingtomato/crypto.ts");
+    const keyring = await server.ssrLoadModule("/src/lib/flyingtomato/keyring.ts");
+    const pair = phrase.createMnemonic();
+    const endpoint = crypto.identityFromPhrase(pair.phrase, pair.keyring);
+    const handle = p === A ? "alicia" : "bobbie";
+    const secrets = { mnemonic: pair.phrase, keyring: pair.keyring, handle, displayName: handle.toUpperCase(), vaultSalt: "s", ...endpoint, tunnelSalt: "", tunnelNonce: "", tunnelCt: "", rsaSpki: btoa("spki-" + handle) };
+    p.dir.unbindIdentity();
+    const mesh = await server.ssrLoadModule("/src/lib/flyingtomato/mesh.ts");
+    store.useFlyingTomato.setState({ secrets, phase: "ready", relays: mesh.createMesh().relays });
+    store.useFlyingTomato.getState().pulse(); // binds identity, anchors the address, opens the keyring
+    people.push({ p, store, keyring, secrets, address: `${handle}@flyingtomato` });
+  }
+  const [a, b] = people;
+  const run = async (who) => {
+    on(who.p);
+    who.p.dir.unbindIdentity();
+    who.store.useFlyingTomato.getState().pulse();
+    await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 40 && (who.p.sent.length, true); i++) await new Promise((r) => setImmediate(r));
+  };
+  const settle = async () => {
+    for (let round = 0; round < 6; round++) {
+      await run(a);
+      await new Promise((r) => setTimeout(r, 300));
+      await run(b);
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  };
+
+  // alicia met bobbie's phone through an invite link: one direct swap gives both phones each other's cards
+  on(a.p);
+  a.p.dir.bindIdentity({ handle: "alicia", displayName: "ALICIA", phone: "5552000001", edSecret: a.secrets.edSecret, edPub: a.secrets.edPub, xPub: a.secrets.xPub, kemPub: a.secrets.kemPub }, a.secrets);
+  on(b.p);
+  b.p.dir.bindIdentity({ handle: "bobbie", displayName: "BOBBIE", phone: "5552000002", edSecret: b.secrets.edSecret, edPub: b.secrets.edPub, xPub: b.secrets.xPub, kemPub: b.secrets.kemPub }, b.secrets);
+  on(a.p);
+  await a.p.dir.exchangeCards(B.b32);
+
+  await a.store.useFlyingTomato.getState().introduce(b.address, "BOBBIE");
+  assert.match(String(a.store.useFlyingTomato.getState().notice), /delivered to BOBBIE.s phone/, String(a.store.useFlyingTomato.getState().notice) + " news=" + a.p.store.get("flyingtomato.news.v1"));
+  await settle();
+
+  on(b.p);
+  const invite = b.store.useFlyingTomato.getState().invites.find((row) => row.from === a.address && !row.answer);
+  assert.ok(invite, "bobbie sees alicia's hello with Yes, No and Block");
+  b.store.useFlyingTomato.getState().answer(invite.id, "yes");
+  await new Promise((r) => setTimeout(r, 300));
+  await settle();
+
+  on(a.p);
+  assert.ok(a.store.useFlyingTomato.getState().peers.some((peer) => peer.address === b.address && peer.trusted), "alicia's chat with bobbie is open");
+  assert.equal(a.keyring.standing(b.address), "mutual");
+  on(b.p);
+  assert.ok(b.store.useFlyingTomato.getState().peers.some((peer) => peer.address === a.address && peer.trusted), "bobbie's chat with alicia is open");
+  assert.equal(b.keyring.standing(a.address), "mutual");
+  const sealed = b.p.store.get("flyingtomato.keyring.v1");
+  assert.ok(sealed && !sealed.includes("alicia"), "the keyring is sealed at rest");
+
+  // and the chat carries a message both ways
+  on(a.p);
+  await a.store.useFlyingTomato.getState().sendDirect(b.address, "hello from alicia");
+  await settle();
+  on(b.p);
+  const thread = b.store.useFlyingTomato.getState().threads.find((t) => t.id === a.address);
+  assert.ok(thread?.messages.some((m) => m.body === "hello from alicia"), "bobbie reads it in the chat");
+});
