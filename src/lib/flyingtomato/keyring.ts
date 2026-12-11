@@ -168,3 +168,17 @@ export function restoreKeyring(blob: string): number {
   if (added) save();
   return added;
 }
+
+/** Drops a contact from the keyring: both certificates go. True when there was one. */
+export function removeEntry(address: string): boolean {
+  if (!open || !open.entries[address]) return false;
+  delete open.entries[address];
+  return save();
+}
+
+/** Contacts whose certificate of this phone never arrived, oldest first. */
+export function awaitingTheirCert(): Entry[] {
+  return entries()
+    .filter((row) => !row.received)
+    .sort((a, b) => a.at - b.at);
+}

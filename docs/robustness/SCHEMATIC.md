@@ -55,6 +55,8 @@ This file explains the model. `WORKPLAN.json` holds the 150 numbered items with 
 | contact lookup (`FT1 ask`) | Nothing shown; answered only for a mutual contact when Contacts help is on | Switch Contacts help on or off (People) |
 | call offer | Call banner | Answer, hang up |
 | declined | Notice | — |
+| signature withdrawn (`revoke`) | Notice; chat closes | Say hello again |
+| anything from a blocked person | Nothing shown | Unblock (People) |
 
 ## How the work proceeds
 
