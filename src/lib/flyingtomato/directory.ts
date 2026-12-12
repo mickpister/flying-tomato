@@ -22,7 +22,6 @@ import { adoptStream, checkHello, openStream, signHello, type Stream } from "./s
 import { mayFetch, offer, receive, sealFile, serve, transferState, type FileRef } from "./files";
 import { MAX_SEATS, RelayRefused, TOO_MANY, joinRelay, newTicket, seatPass, type RelayLink } from "./relay";
 import type { CallPhase, CallRoute, CallStatus, CallVia } from "./callstatus";
-import { readBlocked } from "./presence";
 import { acceptDirect, pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
