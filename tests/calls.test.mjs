@@ -364,7 +364,7 @@ test("the router's bandwidth class comes from measured upload, and changes only 
 
 test("a probe measures the container's upload (its slots) and this phone's upload, paced by acks", { skip }, async () => {
   box.relay.samples = [];
-  net.latencyMs = 5;
+  net.latencyMs = 20;
   on(C);
   C.bw.resetBandwidth();
   const out = await C.relayc.probeContainer(CONTAINER, 120 * 1024);
@@ -373,7 +373,8 @@ test("a probe measures the container's upload (its slots) and this phone's uploa
   assert.equal(box.relay.status().measured, "probe");
   assert.equal(box.relay.status().uploadKbps, out.downKbps);
   assert.equal(box.relay.status().slots, R.slotsFor(out.downKbps));
-  assert.ok(out.rttMs >= 10, `round trip ${out.rttMs} ms over a 5 ms each-way link`);
+  // two 20 ms legs; Date.now() and timers may each round down by a millisecond
+  assert.ok(out.rttMs >= 36, `round trip ${out.rttMs} ms over a 20 ms each-way link`);
 });
 
 /** Plays a recorded arrival trace through a jitter buffer on a 20 ms clock. */
