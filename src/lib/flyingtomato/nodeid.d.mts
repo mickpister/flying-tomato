@@ -13,13 +13,21 @@ export type ChainCheck =
   | { ok: true; reason: ""; nodePub: string; child: string; genesisAt: number; n: number; epochPub: string; epochStart: number; ageMs: number }
   | { ok: false; reason: string };
 export type NodeClove = { nodePub: string; child: string; n: number; epochPub: string; ts: number };
-export type Seen = { node: string; at: number; sig: string };
+export type Seen = { node: string; n: number; at: number; sig: string };
+export type Entry = { id: string; kind: string; bid: string; parents: string[]; seen: Seen };
+export type Observation = { subject: string; observer: string; at: number; sig: string };
+export type KeyserverKeys = { tk: string; key: Uint8Array };
+export type SealedKeys = { v: 1; tk: string; pub: string; net: string; sealed: string; ts: number; sig: string };
 
 export const nodeLines: {
   genesis(g: Omit<Genesis, "sig" | "v">): string;
   epoch(e: Omit<Epoch, "sig" | "v">): string;
   clove(c: NodeClove, digest: string): string;
-  seen(id: string, at: number): string;
+  seen(id: string, n: number, at: number): string;
+  observed(subject: string, observer: string, at: number): string;
+  withdraw(edPub: string, ts: number): string;
+  keyserver(tk: string, pub: string, net: string, sealedHash: string, ts: number): string;
+  keyserverBind(tk: string, pub: string, edPub: string): string;
 };
 export function nodeChildOf(nodePub: string): string;
 export function recordHash(value: unknown): string;
@@ -42,6 +50,26 @@ export function checkSeedAnswers(
 ): { ok: boolean; checked: number; wrong: number; late: boolean; reason: string };
 export function verifyRecord(kind: string, body: unknown, now?: number): boolean;
 export function discBody(r: Record<string, unknown>): Record<string, unknown>;
-export function makeSeen(nodeSecret: string, nodePub: string, id: string, at: number): Seen;
-export function seenOk(seen: unknown, id: string, now?: number): boolean;
+export const MAX_PARENTS: number;
+export const ANON_POW_BITS: number;
+export function bodyId(kind: string, body: unknown): string;
+export function entryId(entry: { kind: string; bid: string; parents: string[] }): string;
+export function networkId(genesis: Genesis): string;
+export function makeStamp(identity: { nodePub: string; n: number; epochSecret: string }, id: string, at: number): Seen;
+export function stampOk(seen: unknown, id: string, chain: Chain | null, now?: number): boolean;
+export function entryOk(entry: unknown, chainOf: (nodePub: string) => Chain | null, now?: number): boolean;
+export function verifyPath(
+  args: { path: Entry[]; root: Genesis; chains: Record<string, Chain> },
+  now?: number,
+): { ok: true; reason: ""; networkId: string; root: Genesis } | { ok: false; reason: string; networkId?: undefined; root?: undefined };
+export function makeObservation(nodeSecret: string, observer: string, subject: string, at: number): Observation;
+export function observationOk(o: unknown): boolean;
+export function firstSeenBy(subject: string, observations: Observation[], chainOf: (nodePub: string) => Chain | null): number | null;
+export function keyserverKeys(kind: "h" | "p", value: string): KeyserverKeys;
+export function sealKeyRecord(self: { edSecret: string; edPub: string }, ks: KeyserverKeys, payload: unknown, net: string, ts?: number): SealedKeys;
+export function openKeyRecord(body: unknown, ks: KeyserverKeys): { edPub: string; payload: unknown };
+export function anonEpoch(now?: number): number;
+export function anonToken(edSecretHex: string, e: number): string;
+export function anonPowOk(tok: string, e: number, nonce: unknown, bits?: number): boolean;
+export function mineAnon(tok: string, e: number, bits?: number): string;
 export function firstSeen<T extends { id: string; seen: Seen }>(a: T, b: T): T;

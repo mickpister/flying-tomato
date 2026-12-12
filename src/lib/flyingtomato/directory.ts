@@ -23,6 +23,7 @@ import { mayFetch, offer, receive, sealFile, serve, transferState, type FileRef 
 import { MAX_SEATS, RelayRefused, TOO_MANY, joinRelay, newTicket, seatPass, type RelayLink } from "./relay";
 import type { CallPhase, CallRoute, CallStatus, CallVia } from "./callstatus";
 import { acceptDirect, pull as pullMailbox, send as sendMailbox, type Item, type Peer, type SelfKeys } from "./notes";
+import { anonBeat } from "./fullnode";
 
 const RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band"];
 const PRESENCE_KIND = 30420;
@@ -852,6 +853,7 @@ type Listing = { published: boolean; listed: boolean | null; key: string; lastBe
 let listing: Listing = { published: false, listed: null, key: "", lastBeat: 0, lastPublish: 0, busy: false };
 let lastOutcome: (Outcome & { at: number; listed: boolean }) | null = null;
 const REPUBLISH_MS = 20 * 60 * 1000;
+let anonAt = 0;
 
 /** What the screens show. Honest about whether anyone can find this phone right now. */
 export function listingStatus(): { reachable: number; asked: number; listed: boolean | null; error?: string; at: number } {
@@ -869,6 +871,11 @@ export async function syncListing(listed: boolean): Promise<void> {
   const key = `${listed ? 1 : 0}|${homeSeeds().join(",")}|${myDestination()}`;
   const mustPublish = !listing.published || listing.key !== key || now - listing.lastPublish > REPUBLISH_MS;
   const mustBeat = listed && now - listing.lastBeat > DISCOVERY.beatMs;
+  // A private phone counts toward "online" with an anonymous beat that names nobody and changes every epoch.
+  if (!listed && listing.published && now - anonAt > DISCOVERY.beatMs) {
+    anonAt = now;
+    void anonBeat(bound.self.edSecret).catch(() => undefined);
+  }
   if (!mustPublish && !mustBeat) return;
   listing.busy = true;
   try {

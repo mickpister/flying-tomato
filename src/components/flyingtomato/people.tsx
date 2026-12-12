@@ -10,6 +10,7 @@ import { formatPhone, readBook } from "@/lib/flyingtomato/phonebook";
 import { useFlyingTomato } from "@/lib/flyingtomato/store";
 import { parseDins } from "@/lib/flyingtomato/names";
 import { DinsAnswer } from "./names-view";
+import { OnlineCount } from "./online-count";
 
 function inviteText(handle: string, phone: string, link: string) {
   const number = phone ? formatPhone(phone) : "the number in the link";
@@ -268,6 +269,7 @@ export function PeopleSearch() {
 
   return (
     <div className="relative mb-3">
+      <OnlineCount />
       <p className="mb-3 text-sm text-fg">
         Your number is {phone ? formatPhone(phone) : "not ready"}. People search that number, or @{mine}.
       </p>

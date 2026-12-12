@@ -14,7 +14,28 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 import { isRecord, keepRead, keepWrite } from "./keep.ts";
-import { SEED_CELLS, checkSeedAnswers, openBoundBulb, openNodeBulb, parseCellName, verifyChain, type Chain } from "./nodeid.mjs";
+import {
+  ANON_POW_BITS,
+  SEED_CELLS,
+  anonEpoch,
+  anonToken,
+  checkSeedAnswers,
+  firstSeenBy,
+  keyserverKeys,
+  mineAnon,
+  networkId,
+  openBoundBulb,
+  openKeyRecord,
+  openNodeBulb,
+  parseCellName,
+  sealKeyRecord,
+  verifyChain,
+  verifyPath,
+  type Chain,
+  type Entry,
+  type Genesis,
+  type Observation,
+} from "./nodeid.mjs";
 import { capAsk, registeredNode } from "./rsac.ts";
 import { readSeeds } from "./seeds.ts";
 import { readCell, recover, stripe } from "./swarmcore.mjs";
@@ -39,16 +60,21 @@ export type NodeReport = {
   records: number;
   networkGenesisAt: number;
   networkGenesisChecked: boolean;
+  /** The hash of the network genesis, when this phone checked it. */
+  networkId: string;
+  /** When the container was first seen, as its joined peers counted it and this phone checked. Null: no peer yet. */
+  firstSeenAt: number | null;
+  observedBy: number;
   pieces: number;
   cells: number;
   at: number;
 };
 export type Known = { report?: NodeReport; seed?: SeedCheck };
 
-type Card = { edPub?: string; child?: string; bulb?: string; chain?: Chain };
+type Card = { edPub?: string; child?: string; bulb?: string; chain?: Chain; observations?: Observation[]; observerChains?: Record<string, Chain> };
 type Health = {
   node?: { n?: number };
-  net?: { mode?: string; peers?: number; listed?: number; pending?: number; records?: number; genesis?: { nodePub?: string; at?: number } };
+  net?: { mode?: string; peers?: number; listed?: number; pending?: number; records?: number; id?: string; genesis?: { nodePub?: string; at?: number } };
   seed?: { pieces?: number; cells?: number };
 };
 
@@ -95,19 +121,36 @@ export async function nodeReport(dest: string, now = Date.now()): Promise<NodeRe
   const net = health.net ?? {};
   let netAt = Number(net.genesis?.at) || 0;
   let netChecked = false;
+  let netGenesis: Genesis | null = null;
   if (ok && v.ok) {
-    if (net.genesis?.nodePub === v.nodePub) netChecked = netAt === v.genesisAt;
+    if (net.genesis?.nodePub === v.nodePub) {
+      netChecked = netAt === v.genesisAt;
+      netGenesis = card.chain?.genesis ?? null;
+    }
     else if (net.genesis?.nodePub) {
       try {
         const got = (await ask(dest, "POST", "/v1/discover", { mode: "chain", nodePub: net.genesis.nodePub })) as { chain?: Chain };
         const g = verifyChain(got.chain, now);
         netChecked = g.ok && g.nodePub === net.genesis.nodePub && g.genesisAt === netAt;
+        if (netChecked) netGenesis = got.chain?.genesis ?? null;
       } catch {
         netChecked = false;
       }
     }
-    if (!netChecked) netAt = v.genesisAt; // only what this phone verified is shown
+    if (!netChecked) {
+      netAt = v.genesisAt; // only what this phone verified is shown
+      netGenesis = card.chain?.genesis ?? null;
+    }
   }
+  // First seen is counted by the container's peers, never its own claim: each observation is checked here.
+  const obs = Array.isArray(card.observations) ? card.observations : [];
+  const chainsOf = card.observerChains ?? {};
+  const chainOf = (pub: string) => {
+    if (pub === card.edPub) return card.chain ?? null;
+    const c = chainsOf[pub];
+    return c && verifyChain(c, now).ok && c.genesis.nodePub === pub ? c : null;
+  };
+  const firstSeenAt = ok ? firstSeenBy(card.edPub ?? "", obs, chainOf) : null;
   const report: NodeReport = {
     dest,
     ok,
@@ -124,6 +167,9 @@ export async function nodeReport(dest: string, now = Date.now()): Promise<NodeRe
     records: Number(net.records) || 0,
     networkGenesisAt: netAt,
     networkGenesisChecked: netChecked,
+    networkId: netGenesis && (!net.id || networkId(netGenesis) === net.id) ? networkId(netGenesis) : "",
+    firstSeenAt,
+    observedBy: new Set(obs.map((o) => o.observer)).size,
     pieces: Number(health.seed?.pieces) || 0,
     cells: Number(health.seed?.cells) || 0,
     at: now,
@@ -258,4 +304,102 @@ export function ageWords(ms: number): string {
   if (h < 48) return `${h} hour${h === 1 ? "" : "s"}`;
   const d = Math.floor(h / 24);
   return `${d} day${d === 1 ? "" : "s"}`;
+}
+
+// ---------------------------------------------------------------- ledger path
+
+export type PathCheck = { ok: boolean; reason: string; networkId: string; onNetwork: boolean; length: number };
+
+/** Asks a container for the path from a ledger entry back to the network genesis, and checks every link here. */
+export async function checkPath(dest: string, id: string, expectNetwork = knownNode(dest).report?.networkId ?? ""): Promise<PathCheck> {
+  const got = (await ask(dest, "POST", "/v1/discover", { mode: "path", id })) as { path: Entry[]; root: Genesis; chains: Record<string, Chain> };
+  const v = verifyPath(got);
+  if (!v.ok) return { ok: false, reason: v.reason, networkId: "", onNetwork: false, length: 0 };
+  return { ok: true, reason: "", networkId: v.networkId, onNetwork: !!expectNetwork && v.networkId === expectNetwork, length: got.path.length };
+}
+
+// ---------------------------------------------------------------- key server
+
+export type KeyPayload = { card: unknown; certs?: unknown[] };
+
+/**
+ * Puts this person's public keys (and, if they choose, the certificates contacts signed for them) on the key server,
+ * sealed under each of their @name and number: only someone who already knows one of them can find and open it.
+ */
+export async function publishSealedKeys(
+  dest: string,
+  self: { edSecret: string; edPub: string; handle: string; phone: string },
+  payload: KeyPayload,
+  net = knownNode(dest).report?.networkId ?? "",
+): Promise<number> {
+  if (!net) throw new Error("Check the container first, so the keys go under the network's id.");
+  let put = 0;
+  const lookups: ["h" | "p", string][] = [["h", self.handle]];
+  if (self.phone) lookups.push(["p", self.phone]);
+  for (const [kind, value] of lookups) {
+    const ks = keyserverKeys(kind, value);
+    try {
+      await ask(dest, "POST", "/v1/discover", { mode: "ks-put", record: sealKeyRecord(self, ks, payload, net) });
+      put += 1;
+    } finally {
+      ks.key.fill(0);
+    }
+  }
+  return put;
+}
+
+/** Looks someone's keys up by @name or number. Null when no container has them; throws when a record does not open. */
+export async function lookupSealedKeys(dests: string[], kind: "h" | "p", value: string): Promise<{ edPub: string; payload: KeyPayload } | null> {
+  const ks = keyserverKeys(kind, value);
+  try {
+    for (const dest of dests.slice(0, 3)) {
+      try {
+        const got = (await ask(dest, "POST", "/v1/discover", { mode: "ks-find", tk: ks.tk }, { retries: 0 })) as { record?: unknown };
+        const opened = openKeyRecord(got.record, ks);
+        return { edPub: opened.edPub, payload: opened.payload as KeyPayload };
+      } catch {
+        // not on that container, or it did not open: the next one
+      }
+    }
+    return null;
+  } finally {
+    ks.key.fill(0);
+  }
+}
+
+// ------------------------------------------------------------------- online
+
+export type Online = { total: number; listed: string[]; anonymous: number; containers: number; at: number };
+
+export async function onlineCount(dest: string): Promise<Online> {
+  return (await ask(dest, "POST", "/v1/discover", { mode: "online" }, { retries: 0 })) as Online;
+}
+
+const ANON_KEY = "flyingtomato.anon.v1";
+
+/**
+ * A private phone's beat: a token from its own secret and the epoch number, so it changes every epoch and nothing ties
+ * one epoch's token to the next or to the phone. It counts toward the online number and is never named.
+ */
+export async function anonBeat(edSecret: string, dests = readSeeds().map((s) => s.dest).slice(0, 3), now = Date.now()): Promise<number> {
+  const e = anonEpoch(now);
+  const tok = anonToken(edSecret, e);
+  const cached = keepRead<{ e: number; pow: string; tag: string }>(ANON_KEY, { e: -1, pow: "", tag: "" }, isRecord as (v: unknown) => v is { e: number; pow: string; tag: string });
+  // Only a short tag of the token is kept, so the stored work proof cannot be tied to old epochs either.
+  const tag = tok.slice(0, 8);
+  let pow = cached.e === e && cached.tag === tag ? cached.pow : "";
+  if (!pow) {
+    pow = mineAnon(tok, e, ANON_POW_BITS);
+    keepWrite(ANON_KEY, { e, pow, tag });
+  }
+  let reached = 0;
+  for (const dest of dests) {
+    try {
+      await ask(dest, "POST", "/v1/discover", { mode: "anon-beat", tok, e, pow }, { retries: 0 });
+      reached += 1;
+    } catch {
+      // that container is away; the next beat tries again
+    }
+  }
+  return reached;
 }

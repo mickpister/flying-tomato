@@ -142,3 +142,70 @@ test("the join list is the owner's: the owner phone's join capability edits it, 
   // Without a token or a registration, the screen says why.
   assert.equal(fullnode.canEditJoin(`Q${"k".repeat(515)}`, ""), false);
 });
+
+test("the ledger: a record's path to the network genesis checks on the phone, and the network id is the genesis hash", { skip }, async () => {
+  on(A);
+  const fullnode = await A.load("fullnode.ts");
+  const nodeid = await A.load("nodeid.mjs");
+  const r = await fullnode.nodeReport(CONTAINER);
+  const card = await container.route("GET", new URL("http://x.invalid/v1/card?chain=1"), {});
+  assert.equal(r.networkId, nodeid.networkId(card.chain.genesis));
+  assert.equal(r.firstSeenAt, null, "a container no peer has seen has no counted first-seen");
+  const entry = container.fed.records().filter((e) => e.parents.length).sort((a, b) => b.seq - a.seq)[0];
+  const ok = await fullnode.checkPath(CONTAINER, entry.id);
+  assert.equal(ok.ok, true, ok.reason);
+  assert.equal(ok.onNetwork, true);
+  assert.ok(ok.length >= 2);
+  // A container that edits a parent link on the way is caught.
+  const real = container.fed.pathOf;
+  container.fed.pathOf = (id) => {
+    const out = real(id);
+    out.path[0] = { ...out.path[0], parents: ["00".repeat(32)] };
+    return out;
+  };
+  const bad = await fullnode.checkPath(CONTAINER, entry.id);
+  container.fed.pathOf = real;
+  assert.equal(bad.ok, false);
+});
+
+test("going private sends a signed withdrawal; sealed keys open only with the right name or number", { skip }, async () => {
+  on(A);
+  const nodeid = await A.load("nodeid.mjs");
+  const nodePub = (await container.route("GET", new URL("http://x.invalid/v1/card"), {})).edPub;
+  const put = A.rollup.buildPut ? A.rollup.buildPut(A.self, false, nodePub) : await A.rollup.buildPutAsync(A.self, false, nodePub);
+  assert.ok(put.withdraw, "a private put carries a withdrawal");
+  assert.equal(nodeid.verifyRecord("withdraw", { edPub: A.self.edPub, ts: put.withdraw.ts, sig: put.withdraw.sig, how: "private" }), true);
+
+  const fullnode = await A.load("fullnode.ts");
+  await fullnode.nodeReport(CONTAINER);
+  const n = await fullnode.publishSealedKeys(CONTAINER, A.self, { card: { handle: A.self.handle, edPub: A.self.edPub }, certs: [] });
+  assert.equal(n, 2, "under the @name and the number");
+  const byName = await fullnode.lookupSealedKeys([CONTAINER], "h", "alice");
+  assert.equal(byName.edPub, A.self.edPub);
+  const byNumber = await fullnode.lookupSealedKeys([CONTAINER], "p", A.self.phone);
+  assert.equal(byNumber.edPub, A.self.edPub);
+  assert.equal(await fullnode.lookupSealedKeys([CONTAINER], "h", "alicia"), null);
+  assert.equal(await fullnode.lookupSealedKeys([CONTAINER], "p", "5551999999"), null);
+});
+
+test("the online count: listed people by @name, a private phone only as a number", { skip }, async () => {
+  on(A);
+  A.signIn();
+  await A.dir.syncListing(true);
+  on(B);
+  B.seeds.addSeed(CONTAINER, "mine");
+  await B.dir.syncListing(false);
+  await B.dir.syncListing(false); // published: the anonymous beat starts
+  const fullnode = await A.load("fullnode.ts");
+  let row = null;
+  for (let i = 0; i < 100; i++) {
+    on(A);
+    row = await fullnode.onlineCount(CONTAINER);
+    if (row.anonymous >= 1) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(row.listed.includes("@alice"));
+  assert.equal(row.anonymous, 1);
+  assert.equal(row.total, row.listed.length + 1);
+  assert.ok(!JSON.stringify(row).includes("bobby") && !JSON.stringify(row).includes(B.self.edPub), "the private phone is never named");
+});

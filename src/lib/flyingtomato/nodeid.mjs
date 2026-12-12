@@ -15,7 +15,7 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { canon, cardBindingsOk, isHex, lines } from "./contract.mjs";
+import { canon, cardBindingsOk, isHex, lines, seal as sealText, tokenAndSeal, unseal } from "./contract.mjs";
 
 export const NODE_ID = 1;
 /** How long one epoch key signs before the container rotates to the next. */
@@ -38,8 +38,16 @@ export const nodeLines = {
   genesis: (g) => `flying-tomato-node-genesis-v1|${g.nodePub}|${g.child}|${g.at}`,
   epoch: (e) => `flying-tomato-node-epoch-v1|${e.nodePub}|${e.n}|${e.epochPub}|${e.start}|${e.prev}`,
   clove: (c, digest) => `flying-tomato-pch-node-v1|${c.nodePub}|${c.child}|${c.n}|${c.epochPub}|${c.ts}|${digest}`,
-  /** A node's word that it accepted a record at `at`. First seen wins on conflicts. */
-  seen: (id, at) => `flying-tomato-node-seen-v1|${id}|${at}`,
+  /** A node's word, by its epoch-n key, that it took DAG entry `id` at `at`. First seen wins on conflicts. */
+  seen: (id, n, at) => `flying-tomato-node-seen-v2|${id}|${n}|${at}`,
+  /** A node's word, by its long-term key, that it first saw another node at `at`. */
+  observed: (subject, observer, at) => `flying-tomato-node-observed-v1|${subject}|${observer}|${at}`,
+  /** A phone takes its listed record off the network. */
+  withdraw: (edPub, ts) => `flying-tomato-withdraw-v1|${edPub}|${ts}`,
+  /** The outer line of a sealed key-server record, by its per-token key. */
+  keyserver: (tk, pub, net, sealedHash, ts) => `flying-tomato-keyserver-v1|${tk}|${pub}|${net}|${sealedHash}|${ts}`,
+  /** Inside the seal: the person's own key vouches for the per-token key. */
+  keyserverBind: (tk, pub, edPub) => `flying-tomato-keyserver-bind-v1|${tk}|${pub}|${edPub}`,
 };
 
 export function nodeChildOf(nodePub) {
@@ -265,6 +273,20 @@ export function verifyRecord(kind, body, now = Date.now()) {
   try {
     if (!body || typeof body !== "object") return false;
     if (kind === "chain") return verifyChain(body, now).ok;
+    if (kind === "genesis") {
+      return body.v === 1 && isHex(body.nodePub, 32) && body.child === nodeChildOf(body.nodePub) && Number.isSafeInteger(body.at) && verifyLine(nodeLines.genesis(body), body.sig, body.nodePub);
+    }
+    if (kind === "observed") return observationOk(body);
+    if (kind === "withdraw") {
+      if (!isHex(body.edPub, 32) || !Number.isSafeInteger(body.ts) || body.ts > now + NODE_SKEW_MS) return false;
+      const line = body.how === "drop" ? lines.drop(body.edPub, body.ts) : body.how === "private" ? nodeLines.withdraw(body.edPub, body.ts) : "";
+      return !!line && verifyLine(line, body.sig, body.edPub);
+    }
+    if (kind === "sealed-keys") {
+      if (body.v !== 1 || !isHex(body.tk, 32) || !isHex(body.pub, 32) || !isHex(body.net, 32) || !Number.isSafeInteger(body.ts) || body.ts > now + NODE_SKEW_MS) return false;
+      if (typeof body.sealed !== "string" || !/^[0-9a-f]+$/.test(body.sealed) || body.sealed.length > 64_000) return false;
+      return verifyLine(nodeLines.keyserver(body.tk, body.pub, body.net, recordHash(body.sealed), body.ts), body.sig, body.pub);
+    }
     if (kind === "keys") {
       if (!isHex(body.edPub, 32) || !Number.isSafeInteger(body.ts) || body.ts > now + NODE_SKEW_MS) return false;
       if (!/^([a-z][a-z0-9-]{2,20})?$/.test(String(body.handle))) return false;
@@ -288,15 +310,185 @@ export function discBody(r) {
   return { th: r.th, tp: r.tp, commitment: r.commitment, proof: r.proof, context: r.context, edPub: r.edPub, ts: r.ts, sig: r.sig, listed: true, card: r.card };
 }
 
-export function makeSeen(nodeSecret, nodePub, id, at) {
-  return { node: nodePub, at, sig: sign(nodeLines.seen(id, at), nodeSecret) };
+// ------------------------------------------------------------- the DAG ledger
+
+/**
+ * Every replicated record is one DAG entry: { kind, bid, parents, seen }. `bid` is sha256 of canon({ kind, body }),
+ * `parents` are the entry ids of the heads it was built on, and the entry id is sha256 of canon({ kind, bid, parents }).
+ * The stamp signs the entry id, so a changed parent link changes the id and breaks the stamp. A body can be pruned
+ * (a withdrawn listing) while its entry stays, so the ledger keeps every link.
+ */
+export const MAX_PARENTS = 8;
+
+export function bodyId(kind, body) {
+  return recordHash({ kind, body });
 }
 
-export function seenOk(seen, id, now = Date.now()) {
-  return !!seen && isHex(seen.node, 32) && Number.isSafeInteger(seen.at) && seen.at <= now + NODE_SKEW_MS && verifyLine(nodeLines.seen(id, seen.at), seen.sig, seen.node);
+export function entryId(entry) {
+  return recordHash({ kind: entry.kind, bid: entry.bid, parents: entry.parents });
 }
 
-/** Total order for two records that claim the same key: first seen wins, then the smaller id. */
+/** The network id: the hash of the network genesis (the earliest verified genesis among joined containers). */
+export function networkId(genesis) {
+  return recordHash(genesis);
+}
+
+/** identity: { nodePub, n, epochSecret }. Signed with the epoch key, so a stamp cannot be made in an epoch already over. */
+export function makeStamp(identity, id, at) {
+  return { node: identity.nodePub, n: identity.n, at, sig: sign(nodeLines.seen(id, identity.n, at), identity.epochSecret) };
+}
+
+/** The stamp names an epoch of the stamping node's chain; its time must fall inside that epoch. */
+export function stampOk(seen, id, chain, now = Date.now()) {
+  if (!seen || !isHex(seen.node, 32) || !Number.isSafeInteger(seen.n) || !Number.isSafeInteger(seen.at)) return false;
+  if (!chain || chain.genesis?.nodePub !== seen.node) return false;
+  const e = chain.epochs?.[seen.n];
+  const next = chain.epochs?.[seen.n + 1];
+  if (!e || seen.at < e.start || (next && seen.at >= next.start) || seen.at > now + NODE_SKEW_MS) return false;
+  return verifyLine(nodeLines.seen(id, seen.n, seen.at), seen.sig, e.epochPub);
+}
+
+/** A header checks when its id is its content and its stamp is good. `chainOf(nodePub)` gives verified chains. */
+export function entryOk(entry, chainOf, now = Date.now()) {
+  if (!entry || typeof entry.kind !== "string" || !isHex(entry.bid, 32) || !Array.isArray(entry.parents)) return false;
+  if (entry.parents.length > MAX_PARENTS || entry.parents.some((p) => !isHex(p, 32))) return false;
+  const sorted = [...new Set(entry.parents)].sort();
+  if (sorted.length !== entry.parents.length || sorted.some((p, i) => p !== entry.parents[i])) return false;
+  if (entry.id !== entryId(entry)) return false;
+  return stampOk(entry.seen, entry.id, chainOf(entry.seen?.node), now);
+}
+
+/**
+ * Checks a path a container returns: headers from a record back to a root, each linked to the one before by a
+ * parent id, every stamp good, and the root a genesis whose body is given. Returns { ok, reason, networkId, root }.
+ */
+export function verifyPath({ path, root, chains }, now = Date.now()) {
+  if (!Array.isArray(path) || !path.length) return { ok: false, reason: "There is no path." };
+  const verified = new Map();
+  const chainOf = (pub) => {
+    if (verified.has(pub)) return verified.get(pub);
+    const c = chains?.[pub];
+    const ok = c && verifyChain(c, now).ok && c.genesis.nodePub === pub ? c : null;
+    verified.set(pub, ok);
+    return ok;
+  };
+  for (let i = 0; i < path.length; i++) {
+    if (!entryOk(path[i], chainOf, now)) return { ok: false, reason: `Entry ${i} on the path does not check.` };
+    if (i > 0 && !path[i - 1].parents.includes(path[i].id)) return { ok: false, reason: `Entry ${i} is not a parent of the entry before it.` };
+  }
+  const last = path[path.length - 1];
+  if (last.kind !== "genesis" || last.parents.length !== 0) return { ok: false, reason: "The path does not end at a genesis." };
+  if (!root || bodyId("genesis", root) !== last.bid || !verifyRecord("genesis", root)) return { ok: false, reason: "The genesis at the end of the path does not check." };
+  return { ok: true, reason: "", networkId: networkId(root), root };
+}
+
+// ------------------------------------------------------- first seen by peers
+
+export function makeObservation(nodeSecret, observer, subject, at) {
+  return { subject, observer, at, sig: sign(nodeLines.observed(subject, observer, at), nodeSecret) };
+}
+
+export function observationOk(o) {
+  return !!o && isHex(o.subject, 32) && isHex(o.observer, 32) && o.subject !== o.observer && Number.isSafeInteger(o.at) && verifyLine(nodeLines.observed(o.subject, o.observer, o.at), o.sig, o.observer);
+}
+
+/**
+ * A node's first-seen time, counted by others: the earliest observation by another node whose chain checks, not
+ * before the observer's own genesis or the subject's. A node's own claim is never counted. Null: nobody saw it yet.
+ */
+export function firstSeenBy(subject, observations, chainOf) {
+  const subjectChain = chainOf(subject);
+  let best = null;
+  for (const o of observations) {
+    if (o.subject !== subject || !observationOk(o)) continue;
+    const oc = chainOf(o.observer);
+    if (!oc || o.at < oc.genesis.at || (subjectChain && o.at < subjectChain.genesis.at)) continue;
+    if (best === null || o.at < best) best = o.at;
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- key server
+
+/**
+ * A key-server record is sealed like a private discovery record: found by a blinded token and opened by a key, both
+ * from the @name or number through the same scrypt, but with their own labels, so they cannot be matched to the
+ * discovery tokens. Only someone who already knows the name or number can find it and open it.
+ */
+export function keyserverKeys(kind, value) {
+  const { sealKey } = tokenAndSeal(kind, value);
+  try {
+    return {
+      tk: bytesToHex(sha256(concatBytes(utf8ToBytes("flying-tomato-ks-tok-v1|"), sealKey))),
+      key: sha256(concatBytes(utf8ToBytes("flying-tomato-ks-seal-v1|"), sealKey)),
+    };
+  } finally {
+    sealKey.fill(0);
+  }
+}
+
+/** A per-token signing key from the person's own secret, so two of their key-server records cannot be linked. */
+function tokenKey(edSecretHex, tk) {
+  const seed = sha256(concatBytes(utf8ToBytes("flying-tomato-ks-key-v1|"), hexToBytes(edSecretHex), hexToBytes(tk)));
+  return { secret: bytesToHex(seed), pub: bytesToHex(ed25519.getPublicKey(seed)) };
+}
+
+/** payload: { card, certs }. Keyring certificates go to the key server only inside this seal. */
+export function sealKeyRecord(self, ks, payload, net, ts = Date.now()) {
+  const tkey = tokenKey(self.edSecret, ks.tk);
+  const bind = sign(nodeLines.keyserverBind(ks.tk, tkey.pub, self.edPub), self.edSecret);
+  const sealed = sealText(ks.key, canon({ v: 1, edPub: self.edPub, payload, bind }));
+  const body = { v: 1, tk: ks.tk, pub: tkey.pub, net, sealed, ts };
+  return { ...body, sig: sign(nodeLines.keyserver(body.tk, body.pub, net, recordHash(sealed), ts), tkey.secret) };
+}
+
+/** Opens with the keys from the right name or number; throws on any other. */
+export function openKeyRecord(body, ks) {
+  if (!body || body.tk !== ks.tk) throw new Error("That record was sealed for another name or number.");
+  const inner = JSON.parse(unseal(ks.key, body.sealed));
+  if (!inner || inner.v !== 1 || !isHex(inner.edPub, 32) || !verifyLine(nodeLines.keyserverBind(body.tk, body.pub, inner.edPub), inner.bind, inner.edPub)) {
+    throw new Error("The sealed keys are not vouched for by the key inside them.");
+  }
+  return { edPub: inner.edPub, payload: inner.payload };
+}
+
+// ------------------------------------------------------- anonymous beats
+
+/** A private phone's beat: a token that changes every epoch and cannot be tied to the one before or to the phone. */
+export const ANON_POW_BITS = 16;
+
+export function anonEpoch(now = Date.now()) {
+  return Math.floor(now / EPOCH_MS);
+}
+
+export function anonToken(edSecretHex, e) {
+  return bytesToHex(sha256(concatBytes(utf8ToBytes(`flying-tomato-anon-v1|${e}|`), hexToBytes(edSecretHex))));
+}
+
+function zeroBits(bytes) {
+  let bits = 0;
+  for (const b of bytes) {
+    if (b === 0) {
+      bits += 8;
+      continue;
+    }
+    return bits + Math.clz32(b) - 24;
+  }
+  return bits;
+}
+
+export function anonPowOk(tok, e, nonce, bits = ANON_POW_BITS) {
+  return isHex(tok, 32) && /^[0-9a-f]{1,16}$/.test(String(nonce)) && zeroBits(sha256(utf8ToBytes(`flying-tomato-anon-pow-v1|${tok}|${e}|${nonce}`))) >= bits;
+}
+
+export function mineAnon(tok, e, bits = ANON_POW_BITS) {
+  for (let i = 0; ; i++) {
+    const nonce = i.toString(16);
+    if (anonPowOk(tok, e, nonce, bits)) return nonce;
+  }
+}
+
+/** Total order for two entries that claim the same key: first seen wins, then the smaller id. */
 export function firstSeen(a, b) {
   if (a.seen.at !== b.seen.at) return a.seen.at < b.seen.at ? a : b;
   return a.id < b.id ? a : b;
