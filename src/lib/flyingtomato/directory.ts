@@ -39,7 +39,7 @@ const CALL_KIND = 30429;
 
 export type CallPacket = {
   /** decline and busy answer an offer; they were added after 0.01 and older phones ignore them. */
-  kind: "offer" | "answer" | "frame" | "hangup" | "decline" | "busy" | "rejoin" | "seat";
+  kind: "offer" | "answer" | "frame" | "hangup" | "decline" | "busy" | "rejoin" | "seat" | "rekey";
   from: string;
   /** An address, or "*" for everyone in a group call. */
   to: string;
@@ -52,6 +52,9 @@ export type CallPacket = {
   /** On "seat": the seat handed on and who now holds it. */
   seat?: number;
   member?: string;
+  /** On "rekey": the re-key number. Delivered to this phone's call screen with `key`, the new call key (hex). */
+  epoch?: number;
+  key?: string;
   /** On "decline" of a rejoin: why, in words the call screen shows. */
   reason?: string;
   /** This phone only: which path to try. Never sent. */
@@ -1211,6 +1214,8 @@ type Group = {
   away: Set<string>;
   /** Seats handed out and not yet taken, with when. */
   pending: Map<number, number>;
+  /** Re-key counter: a re-key with a number not above this one is old and ignored. */
+  epoch: number;
 };
 const groups = new Map<string, Group>();
 /** Groups this phone left, so it can ask to come back. */
@@ -1527,7 +1532,7 @@ export async function placeGroupCall(members: string[], offers: Record<string, C
     throw new RelayRefused("too-many", STAR_FULL);
   }
   const order = [callSelf, ...others];
-  const group: Group = { id, host: callSelf, members: order, everyone: new Set(order), key, present: new Set([0]), away: new Set(), pending: new Map() };
+  const group: Group = { id, host: callSelf, members: order, everyone: new Set(order), key, present: new Set([0]), away: new Set(), pending: new Map(), epoch: 0 };
   groups.set(id, group);
   setStatus(id, { ...base, phase: "connecting" });
   if (viaContainer) {
@@ -1584,7 +1589,75 @@ function seatMoved(g: Group, seat: number, here: boolean): void {
   if (here) {
     g.present.add(seat);
     g.pending.delete(seat);
-  } else g.present.delete(seat);
+  } else {
+    g.present.delete(seat);
+    // someone left or dropped: whoever hands out seats now makes fresh keys for the people still seated
+    if (issuer(g)) void rekey(g);
+  }
+}
+
+/** Tells this phone's call screen the group's call key changed. Never sent anywhere. */
+function announceKey(g: Group, from: string): void {
+  if (!g.key) return;
+  const local: CallPacket = { kind: "rekey", from, to: callSelf, group: g.id, key: g.key, epoch: g.epoch };
+  for (const listener of callListeners) listener(local);
+}
+
+/**
+ * Fresh call and room keys after someone leaves or is refused, sealed only to the people still in the call, so a
+ * person who left cannot read what is said afterwards even if the container passes it to them. A person let back in
+ * gets the keys current at that moment inside their seat grant.
+ */
+async function rekey(g: Group): Promise<void> {
+  if (!g.key || groups.get(g.id) !== g) return;
+  const epoch = g.epoch + 1;
+  const call = bytesToHex(randomBytes(32));
+  const room = g.relay ? bytesToHex(randomBytes(32)) : undefined;
+  const plain = JSON.stringify({ call, room, epoch });
+  // who is still here: seated people through a container, people not away on the host's phone
+  const stay: [number, string][] = g.relay
+    ? [...g.present].filter((seat) => seat !== g.relay!.seat).map((seat) => [seat, g.members[seat] ?? ""] as [number, string])
+    : g.members.map((m, i) => [i, m] as [number, string]).filter(([, m]) => m !== callSelf && !g.away.has(m));
+  for (const [seat, member] of stay) {
+    const card = cardFor(member);
+    if (!card) continue; // without their card this phone cannot seal for them; the next re-key by the host will
+    const packet: CallPacket = { kind: "rekey", from: callSelf, to: member, group: g.id, epoch, envelope: sealHybrid(plain, card.xPub, card.kemPub), nonce: bytesToHex(randomBytes(8)) };
+    // sealed under the old room key as well, and addressed to that one seat
+    if (g.relay) g.relay.send(seat, sealedLine(packet));
+    else callStreams.get(member)?.send(`FT1 call ${sealedLine(packet)}`);
+  }
+  g.epoch = epoch;
+  g.key = call;
+  if (room && g.relay) {
+    g.relay.setKey(room);
+    if (g.via) g.via = { ...g.via, key: room };
+  }
+  announceKey(g, callSelf);
+}
+
+/** Takes a re-key meant for this phone from someone in the call. */
+function takeRekey(g: Group, packet: CallPacket): void {
+  if (!bound || typeof packet.epoch !== "number" || packet.epoch <= g.epoch || !packet.envelope) return;
+  let keys: { call?: unknown; room?: unknown; epoch?: unknown };
+  try {
+    keys = JSON.parse(openHybrid(packet.envelope as Parameters<typeof openHybrid>[0], bound.keys.xSecret, bound.keys.kemSecret));
+  } catch {
+    return;
+  }
+  if (typeof keys.call !== "string" || !/^[0-9a-f]{64}$/.test(keys.call) || keys.epoch !== packet.epoch) return;
+  g.epoch = packet.epoch;
+  g.key = keys.call;
+  if (typeof keys.room === "string" && /^[0-9a-f]{64}$/.test(keys.room) && g.relay) {
+    g.relay.setKey(keys.room);
+    if (g.via) g.via = { ...g.via, key: keys.room };
+  }
+  announceKey(g, packet.from);
+}
+
+/** The group's current keys and re-key number, as this phone holds them. */
+export function groupKeys(id: string): { call?: string; room?: string; epoch: number } | null {
+  const g = groups.get(id);
+  return g ? { call: g.key, room: g.relay?.ticket.key, epoch: g.epoch } : null;
 }
 
 /** Whether this phone hands out seats right now: the host when it is in the call, else the lowest seated member. */
@@ -1606,8 +1679,10 @@ function freeSeat(g: Group, address: string, now = Date.now()): number {
   return -1;
 }
 
-const refuse = (g: Group, to: string, reason: string) =>
+const refuse = (g: Group, to: string, reason: string) => {
   void sendInvite(to, { kind: "decline", from: callSelf, to, group: g.id, reason, nonce: bytesToHex(randomBytes(8)) }).catch(() => undefined);
+  void rekey(g); // whoever was refused may still hold an older key
+};
 
 /** Lets someone who left back in, when they are not barred and a seat is free. */
 async function letBackIn(g: Group, address: string): Promise<void> {
@@ -1625,7 +1700,7 @@ async function letBackIn(g: Group, address: string): Promise<void> {
     g.everyone.add(address);
     // everyone else learns who holds the seat, sealed under the room key so the container cannot fake it
     g.relay.send("*", sealedLine({ kind: "seat", from: callSelf, to: "*", group: g.id, seat, member: address, nonce: bytesToHex(randomBytes(8)) }));
-    const offer: CallPacket = { kind: "offer", from: callSelf, to: address, fromName: "", envelope, group: g.id, members: g.members.slice(), via: seatPass(g.relay.ticket, seat, token) };
+    const offer: CallPacket = { kind: "offer", from: callSelf, to: address, fromName: "", envelope, group: g.id, members: g.members.slice(), via: seatPass(g.relay.ticket, seat, token), epoch: g.epoch };
     await sendInvite(address, offer).catch(() => undefined);
     return;
   }
@@ -1746,6 +1821,7 @@ function noteArrival(packet: CallPacket): boolean {
         present: new Set(),
         away: new Set(),
         pending: new Map(),
+        epoch: typeof packet.epoch === "number" ? packet.epoch : 0,
       });
       const back = pastGroups.delete(packet.group);
       setStatus(packet.group, { phase: "ringing", group: true, members: n, outgoing: false, route: packet.via ? "relayed" : "direct", ...(back ? { message: "You were let back in." } : {}) });
@@ -1765,6 +1841,10 @@ function noteArrival(packet: CallPacket): boolean {
       return false;
     }
     if (!g.members.includes(packet.from)) return false;
+    if (packet.kind === "rekey") {
+      if (packet.to === callSelf) takeRekey(g, packet);
+      return false;
+    }
     if (packet.kind === "seat") {
       // only someone already seated may hand a seat on; the line was sealed under the room key (or came from the host)
       if (typeof packet.seat !== "number" || typeof packet.member !== "string" || packet.seat < 0 || packet.seat >= MAX_SEATS) return false;
@@ -1784,7 +1864,10 @@ function noteArrival(packet: CallPacket): boolean {
       leaveGroup(g, "ended");
       return true;
     }
-    if (packet.kind === "hangup" || packet.kind === "decline") g.away.add(packet.from);
+    if (packet.kind === "hangup" || packet.kind === "decline") {
+      g.away.add(packet.from);
+      if (!g.relay && issuer(g)) void rekey(g); // the host's phone carries the call: it re-keys for those still in it
+    }
     return true;
   }
   const leg = legs.get(packet.from);

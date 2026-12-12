@@ -10,7 +10,9 @@ export type CallWire =
   | ({ kind: "frame"; from: string; to: string; seq: number; nonce: string; ct: string } & Extra)
   | ({ kind: "hangup"; from: string; to: string } & Extra)
   | ({ kind: "decline"; from: string; to: string } & Extra)
-  | ({ kind: "busy"; from: string; to: string } & Extra);
+  | ({ kind: "busy"; from: string; to: string } & Extra)
+  /** Local only: the group's call key changed (someone left). Never sent. */
+  | ({ kind: "rekey"; from: string; to: string; key: string; epoch: number } & Extra);
 
 const listeners = new Set<(message: CallWire) => void>();
 let channel: BroadcastChannel | null = null;

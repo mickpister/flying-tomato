@@ -48,6 +48,14 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   Otherwise the issuer hands their old seat back if it is free, else the lowest free one, with a fresh token and the
   call key sealed for them; their phone answers it at once. Members can only issue for people who are their own
   keyring contacts (a sealed invite needs the card); the host is a contact of everyone.
+- **Re-key on leave (owner decision).** When someone leaves or drops (the container's `relay-left`, or a hang-up on
+  a phone-hosted call) or a rejoin is refused, the phone that hands out seats makes a fresh call key and room key,
+  seals them with each remaining person's hybrid key (`rekey` packet with an `epoch`, sent only to their seat or
+  stream), and switches over. The room link keeps the previous room key, and the call screen the previous call key,
+  for lines already on their way. A rejoining person's seat grant carries the current keys and epoch. directory.ts
+  `groupKeys(id)` shows the keys and epoch a phone holds; the call screen gets a local `rekey` packet with the new
+  key (never sent). Tested: a departed member cannot open audio or room lines sent after they left; a rejoined
+  member can. A seat-giver re-keys only for people whose card it holds; the host holds everyone's.
 - **Ejection hook for agent "names":** `setEjectedCheck((edPub, root?) => boolean)` in directory.ts. Default: nobody.
   Register your signed-ejection check there when it lands; a local block always counts as well.
 - **Phone-hosted groups hold 4 (owner decision).** With no container (or `prefer: "direct"`), a group of more than
@@ -76,8 +84,8 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   `Stream.ping()` / `Stream.rtt` in stream.ts, `jitter.ts`, `callstatus.ts`.
 - directory.ts: `callStatus`, `callStatuses`, `subscribeCallStatus`, `clearCallStatus`, `placeGroupCall`,
   `groupMembers`, `callRtt`, `pollCalls`, `rejoinGroup`, `pastGroupIds`, `setGroupKey`, `setEjectedCheck`,
-  `STAR_MAX`, `STAR_FULL`. `CallPacket` gains optional `group`, `members`, `via` (with this seat's `token`), `prefer`,
-  `seat`, `member`, `reason`, and kinds `rejoin` and `seat`. relay.ts adds `seatPass` and `RelayLink.issue`.
+  `STAR_MAX`, `STAR_FULL`, `groupKeys`. `CallPacket` gains optional `group`, `members`, `via` (with this seat's `token`), `prefer`,
+  `seat`, `member`, `reason`, `epoch`, `key`, and kinds `rejoin`, `seat` and `rekey`. relay.ts adds `seatPass` and `RelayLink.issue`.
 - Container: `relay.mjs` (`Relay`, `slotsFor`, `costOf`, `FULL`, `TOO_MANY`); server.mjs exports `voiceRelay` and
   `serveLines`. `voiceRelay` is the call relay on SAM line streams; it is separate from agent "network"'s
   `POST /v1/mailbox` mode `relay`, which delivers single signed wire items. Agent "network": a phone using a container as a relay for other traffic can reuse the same
@@ -91,6 +99,4 @@ numbered 88 and 89, and voice relaying on a container. Mirrored in both reposito
   it is not probed on a timer, to keep idle containers quiet.
 - Phones measure their own upload from files they send and from probes. A phone that never sends a file and never
   presses "Measure" stays at class L.
-- A person who left still knows the room key and the call key; a new seat needs a fresh token, but the call is not
-  re-keyed when someone leaves.
 - Concealment is silence, not Opus packet-loss concealment; opusscript does not expose a PLC decode call.

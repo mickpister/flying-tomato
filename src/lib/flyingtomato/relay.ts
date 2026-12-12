@@ -107,6 +107,8 @@ export type RelayLink = {
   present: number[];
   /** Hands a free seat to someone with a fresh one-time token, and returns the token for their sealed invite. */
   issue(seat: number): string;
+  /** Switches to a new room key (a re-key after someone left); lines under the previous key still open for a while. */
+  setKey(next: string): void;
   /** Seals and sends one line to a seat, or to every other seat with "*". */
   send(to: number | "*", plain: string): boolean;
   close(): void;
@@ -132,11 +134,15 @@ export async function joinRelay(
       ? { relay: "open", ticket: t.ticket, seats: t.seats, tokens: t.tokens.map(hashOf) }
       : { relay: "join", ticket: t.ticket, seat, token: t.token };
   const { stream, reply } = await openLine(t.dest, hello, timeoutMs);
+  // This link's own copy: a re-key changes its room key without touching the invite it came from.
+  const room: RelayTicket = { ...t };
+  let previous = "";
   const present = (/^FT1 stream-ok relay \d+ \d+ ([\d,]+)$/.exec(reply)?.[1] ?? String(seat)).split(",").map(Number);
   stream.listen((line) => {
     const m = /^FT1 relay (\d) (\S+)$/.exec(line);
     if (m) {
-      const plain = openFrom(t.key, m[2] as string);
+      // lines sealed just before a re-key still open under the key before it
+      const plain = openFrom(room.key, m[2] as string) ?? (previous ? openFrom(previous, m[2] as string) : null);
       if (plain !== null) onLine(Number(m[1]), plain);
       return;
     }
@@ -159,12 +165,17 @@ export async function joinRelay(
       stream.send(`FT1 relay-seat ${s} ${hashOf(token)}`);
       return token;
     },
-    ticket: t,
+    ticket: room,
+    setKey: (next) => {
+      if (next === room.key) return;
+      previous = room.key;
+      room.key = next;
+    },
     stream,
     get closed() {
       return stream.closed;
     },
-    send: (to, plain) => stream.send(`FT1 relay ${to} ${sealFor(t.key, plain)}`),
+    send: (to, plain) => stream.send(`FT1 relay ${to} ${sealFor(room.key, plain)}`),
     close: () => stream.close(),
   };
 }

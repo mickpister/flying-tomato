@@ -53,6 +53,8 @@ type Live = {
   pending: Int16Array;
   inbound: Map<string, Inbound>;
   seenPayloads: Set<string>;
+  /** The call key before the last re-key, for frames that were already on their way. */
+  prevKey: Uint8Array | null;
   heardRemote: boolean;
 };
 
@@ -181,6 +183,12 @@ export function Voice() {
         setStatusKey(message.group ?? message.from);
       }
       const live = liveRef.current;
+      if (message.kind === "rekey" && live?.group && message.group === live.group) {
+        // someone left: audio from now on is sealed under a key they never had
+        live.prevKey = live.session.key;
+        live.session.key = hexToBytes(message.key);
+        return;
+      }
       if ((message.kind === "hangup" || message.kind === "decline") && (message.to === me || message.from === me)) {
         if (!message.group || message.from === me) {
           setOffer((current) => (current && (current.from === message.from || current.from === message.to) ? null : current));
@@ -252,7 +260,15 @@ export function Voice() {
         if (live.seenPayloads.has(id)) return;
         live.seenPayloads.add(id);
         if (live.seenPayloads.size > 400) live.seenPayloads.delete(live.seenPayloads.values().next().value as string);
-        const opened = openAes(live.session.key, bytesToHex(payload.subarray(0, 12)), bytesToHex(payload.subarray(12)));
+        const nonce = bytesToHex(payload.subarray(0, 12));
+        const body = bytesToHex(payload.subarray(12));
+        let opened: Uint8Array;
+        try {
+          opened = openAes(live.session.key, nonce, body);
+        } catch (err) {
+          if (!live.prevKey) throw err;
+          opened = openAes(live.prevKey, nonce, body);
+        }
         frames = unpackFrames(opened);
       } else {
         const raw = openAes(live.session.key, message.nonce, message.ct);
@@ -326,6 +342,7 @@ export function Voice() {
           pending: new Int16Array(0),
           inbound: new Map(),
           seenPayloads: new Set(),
+          prevKey: null,
           heardRemote: false,
         };
         liveRef.current = live;

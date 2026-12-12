@@ -247,6 +247,28 @@ test("a group of three through the container: every frame reaches the two others
   assert.deepEqual(E.calls.describeCall(E.dir.callStatus(id)).actions, ["rejoin", "dismiss"]);
   const room = [...box.relay.rooms.values()].at(-1);
   assert.deepEqual([...room.members.keys()].sort(), [0, 1]);
+
+  // cora re-keys for those still seated: dov gets the new keys, sealed to him; ezra keeps only the old ones
+  const oldRoom = heard.get(E).find((x) => x.kind === "offer" && x.group === id).via.key;
+  for (let i = 0; i < 50 && D.dir.groupKeys(id)?.epoch !== 1; i++) await wait(20);
+  on(C);
+  const k1 = C.dir.groupKeys(id);
+  on(D);
+  assert.deepEqual(D.dir.groupKeys(id), k1);
+  assert.equal(k1.epoch, 1);
+  assert.notEqual(k1.call, CALL_KEY);
+  assert.notEqual(k1.room, oldRoom);
+  assert.ok(heard.get(D).some((x) => x.kind === "rekey" && x.key === k1.call), "dov's call screen got the new call key");
+  assert.ok(!heard.get(E).some((x) => x.kind === "rekey"), "ezra got nothing");
+  // audio sealed after he left does not open with anything he holds, at either layer
+  const after = C.crypto.sealAes(C.crypto.hexToBytes(k1.call), new TextEncoder().encode("said after ezra left"));
+  assert.throws(() => E.crypto.openAes(E.crypto.hexToBytes(CALL_KEY), after.nonce, after.ct));
+  assert.equal(new TextDecoder().decode(D.crypto.openAes(D.crypto.hexToBytes(k1.call), after.nonce, after.ct)), "said after ezra left");
+  frameFrom(D, id, "after-ezra");
+  await wait(60);
+  const line = box.seen.filter((l) => l.startsWith("FT1 relay * ")).at(-1).split(" ")[3];
+  assert.equal(E.relayc.openFrom(oldRoom, line), null, "the container's copy does not open under the room key ezra had");
+  assert.match(E.relayc.openFrom(k1.room, line), /after-ezra/);
   // the token ezra used is spent: he cannot walk back in with it
   const oldVia = heard.get(E).find((x) => x.kind === "offer" && x.group === id).via;
   await assert.rejects(E.relayc.joinRelay(oldVia, oldVia.seat, () => undefined), (err) => err.reason === "seat");
@@ -258,6 +280,15 @@ test("a group of three through the container: every frame reaches the two others
   const back = heard.get(E).filter((x) => x.kind === "offer" && x.group === id).at(-1);
   assert.notEqual(back.via.token, oldVia.token, "a fresh one-time token");
   assert.equal(back.via.seat, 2, "his old seat, which was free");
+  // his grant carries the keys of now, sealed to him
+  on(C);
+  const k2 = C.dir.groupKeys(id);
+  on(E);
+  assert.equal(E.crypto.openHybrid(back.envelope, E.keys.xSecret, E.keys.kemSecret), k2.call);
+  assert.equal(back.via.key, k2.room);
+  // nobody left since the re-key, so the key he is given opens what was said in the meantime
+  assert.equal(k2.call, k1.call);
+  assert.equal(new TextDecoder().decode(E.crypto.openAes(E.crypto.hexToBytes(k2.call), after.nonce, after.ct)), "said after ezra left");
   on(E);
   E.dir.pushCall({ kind: "answer", from: E.address, to: "*", group: id });
   await wait(80);
@@ -268,6 +299,8 @@ test("a group of three through the container: every frame reaches the two others
   await wait(120);
   assert.equal(frames(E).length, before + 1);
   assert.ok(frames(D).includes("e2") && frames(C).includes("e2"));
+  on(E);
+  assert.equal(E.dir.groupKeys(id).epoch, k2.epoch, "the rejoined phone carries on from the current re-key");
 
   // the container cannot put someone in a seat: a sealed frame it replays as coming from a seat nobody handed out is
   // dropped by every phone, and a join without a token is refused
@@ -294,6 +327,13 @@ test("a group of three through the container: every frame reaches the two others
   assert.equal(E.dir.callStatus(id).phase, "declined");
   assert.equal(E.dir.callStatus(id).message, "The host does not let you back into this call.");
   assert.equal(E.calls.describeCall(E.dir.callStatus(id)).title, "Not let back in");
+  // leaving and the refusal both re-keyed: dov holds keys ezra never saw
+  on(C);
+  const k3 = C.dir.groupKeys(id);
+  assert.ok(k3.epoch >= k2.epoch + 2, `re-keyed on leave and on refusal (${k2.epoch} -> ${k3.epoch})`);
+  for (let i = 0; i < 50 && D.dir.groupKeys(id)?.epoch !== k3.epoch; i++) await wait(20);
+  on(D);
+  assert.deepEqual(D.dir.groupKeys(id), k3);
   on(C);
   presence.setBlocked(E.address, false);
 
@@ -329,6 +369,16 @@ test("a group of three with no container: the host's phone passes frames between
   // direct addresses now known to the host and from the members to the host
   for (const [x, y] of [[C, D], [C, E], [D, C], [E, C]]) contacts(x, y, true);
   const { id } = await groupOfThree("direct");
+  // dov leaves: the host's phone re-keys for ezra only
+  on(D);
+  D.dir.pushCall({ kind: "hangup", from: D.address, to: C.address, group: id });
+  for (let i = 0; i < 50 && E.dir.groupKeys(id)?.epoch !== 1; i++) await wait(20);
+  on(C);
+  const k = C.dir.groupKeys(id);
+  assert.equal(k.epoch, 1);
+  on(E);
+  assert.equal(E.dir.groupKeys(id).call, k.call);
+  assert.ok(!heard.get(D).some((x) => x.kind === "rekey" && x.group === id), "dov got no new key");
   // with no container the host's phone carries the call, so its hang-up ends it for everyone
   on(C);
   C.dir.pushCall({ kind: "hangup", from: C.address, to: "*", group: id });
